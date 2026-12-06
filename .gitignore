@@ -1,0 +1,11 @@
+# PlatformIO build output (any sketch)
+.pio/
+.vscode/
+*.bin
+*.elf
+
+# WiFi credentials: each sketch keeps them in include/secrets.h (template: secrets.example.h)
+**/include/secrets.h
+
+# Local Claude Code settings
+.claude/settings.local.json
