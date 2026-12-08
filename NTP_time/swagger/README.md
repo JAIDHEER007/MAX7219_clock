@@ -73,7 +73,8 @@ name if the name does not resolve.
 
 The API has no authentication. Anyone on the LAN can change the timezone, the display
 format or the brightness, and can start the font test, so keep the device on the local
-network and do not port-forward it.
+network and do not port-forward it. The WiFi setup endpoints (the "Setup hotspot" tag) only
+answer on the setup hotspot, which is open only while FLASH is held for 3 s (password on the display).
 
 Brightness on USB power: keep `POST /setbrightness` at 0 to 4 when the clock is powered
 from a USB port. Higher levels with many lit pixels can exceed the ~500 mA a USB port
