@@ -93,3 +93,13 @@
 - RAM: `[====      ] 41.3% (used 33868 bytes from 81920 bytes)`
 - Flash: `[====      ] 39.7% (used 415163 bytes from 1044464 bytes)`
 - Serial monitor not started; run `~/.platformio/penv/bin/pio device monitor` to see boot output.
+
+## 2026-12-08 12:39:28 — UPLOAD
+
+- Command: `~/.platformio/penv/bin/pio run -d NTP_time -t upload` (run from the repo root)
+- Change: WiFi setup hotspot with captive setup page (include/setup_page.h), FLASH button (GPIO0) 3 s hold to open/close the setup page, WiFi settings in LittleFS /wifi.json, WiFi on/off, new endpoints /setupstate, /scan, /setwifi, /wifipower, /syncntp, /closesetup
+- Result: SUCCESS (about 10.2 s, upload stage 10.24 s), hard reset via RTS
+- RAM: `[====      ]  43.9% (used 35936 bytes from 81920 bytes)`
+- Flash: `[====      ]  42.3% (used 441499 bytes from 1044464 bytes)`
+- Warnings: only the udev hint to install `99-platformio-udev.rules`
+- Serial monitor not started; run `~/.platformio/penv/bin/pio device monitor` to see boot output.
