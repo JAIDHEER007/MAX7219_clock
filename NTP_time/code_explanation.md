@@ -10,19 +10,27 @@ NTP_time is a clock for the MAX7219 FC16 4x 8x8 LED matrix on an ESP8266.
 
 - It joins your WiFi network and advertises itself over mDNS as `esp8266clock.local`.
 - It gets UTC time from NTP servers and re-syncs every hour.
+- A DS3231 RTC on I2C (SDA = D2, SCL = D1) keeps UTC across power cuts. It is loaded
+  at boot, so the clock shows the time before WiFi is up. Each NTP sync writes it back.
+  Section 3.10 explains the time sources and the RTC logic.
+- It answers SNTP requests on UDP port 123, so LAN devices can use it as a time source
+  (section 3.11).
 - It shows local time on the matrix as four digits (HHMM, 24-hour format), or as six digits (HH MM SS) in seconds mode.
 - It has a `POST /setformat` endpoint that switches between the two formats. The choice is stored in LittleFS too.
 - It offers a small REST API (section 3.5) to set or reset the timezone, set the display
   format and brightness, and start a font test. The timezone, format and brightness are
   stored in LittleFS, so they survive reboots.
-- Until the clock has synced, the display shows a status word: `WIFI?`, `WIFI`, or `NTP`. WiFi events also scroll a message across the matrix (see section 3.8).
+- Until there is a valid time (from the RTC or from NTP), the display shows a status word: `WIFI?`, `WIFI`, or `NTP`. WiFi events also scroll a message across the matrix (see section 3.8).
 
 The boot flow looks like this:
 
 ```mermaid
 flowchart TD
     A[Boot: setup] --> B[Start display, LittleFS, load timezone]
-    B --> C[Start WiFi connect and REST server]
+    B --> RT{RTC found and valid?}
+    RT -- yes --> RS[Set system clock from RTC]
+    RT -- no --> C[Start WiFi connect and REST server]
+    RS --> C
     C --> D{WiFi connected?}
     D -- yes, first time --> E[configTime: start NTP]
     E --> F[Start mDNS: esp8266clock.local]
@@ -30,7 +38,9 @@ flowchart TD
     F --> G[loop]
     G --> H[handleWifi: MDNS.update]
     H --> I[server.handleClient: REST requests]
-    I --> J[updateDisplay: show status or time]
+    I --> RW[serviceRtc: RTC write after NTP, hourly RTC re-sync]
+    RW --> NS[serviceNtpServer: answer NTP requests on UDP 123]
+    NS --> J[updateDisplay: show status or time]
     J --> G
 ```
 
@@ -38,7 +48,7 @@ flowchart TD
 
 | File | Purpose |
 |------|---------|
-| `src/main.cpp` | The firmware. Configuration, display, timezone storage, REST API, WiFi/NTP/mDNS, `setup()` and `loop()`. |
+| `src/main.cpp` | The firmware. Configuration, display, timezone storage, REST API, WiFi/NTP/mDNS, the DS3231 RTC, the NTP server, `setup()` and `loop()`. |
 | `include/posix_tz.h` | A small header with no Arduino dependencies. It checks whether a string is a valid POSIX timezone (TZ) string. |
 | `include/font_digits4.h` | The narrow 4x7 digit font used by seconds mode. It is a `PROGMEM` table in the MD_MAX72XX font format. See section 5. |
 | `include/secrets.example.h` | A template for WiFi credentials. It is committed to the repository and contains empty values. |
@@ -58,13 +68,15 @@ lib_deps =
     majicdesigns/MD_MAX72XX@^3.5.1
     majicdesigns/MD_Parola@^3.7.3
     bblanchon/ArduinoJson@^7.0.0
+    adafruit/RTClib@^2.1.4
 ```
 
-These are the three external libraries:
+These are the four external libraries:
 
 - `MD_MAX72XX` drives the MAX7219 chips.
 - `MD_Parola` provides the text display on top of MD_MAX72XX.
 - `ArduinoJson` parses and builds the JSON in the REST API.
+- `RTClib` drives the DS3231 RTC (`RTC_DS3231`). It pulls in Adafruit BusIO.
 
 The ESP8266 core, mDNS, WebServer, LittleFS and SNTP support come with the
 framework and do not need to be listed in `lib_deps`.
@@ -108,6 +120,10 @@ const char*    BRIGHTNESS_FILE      = "/brightness.txt"; // "0".."15"
 const uint8_t  BRIGHTNESS_MIN       = 0;                 // MAX7219 hardware range
 const uint8_t  BRIGHTNESS_MAX       = 15;
 const uint32_t FONT_TEST_STEP_MS    = 1000;              // each /testfont step is shown this long
+const uint32_t RTC_RESYNC_INTERVAL_MS = 60UL * 60UL * 1000UL;   // RTC -> system clock while NTP is down
+const uint32_t NTP_STALE_MS         = 2UL * 60UL * 60UL * 1000UL; // NTP counts as lost after this
+const uint16_t RTC_MIN_YEAR         = 2025;              // earlier or later means the RTC was never set
+const uint16_t RTC_MAX_YEAR         = 2099;
 ```
 
 - `HOSTNAME` is both the WiFi hostname and the mDNS name.
@@ -122,6 +138,10 @@ const uint32_t FONT_TEST_STEP_MS    = 1000;              // each /testfont step 
 - `BRIGHTNESS_FILE` is the LittleFS path where the brightness is saved. `BRIGHTNESS_MIN`
   and `BRIGHTNESS_MAX` are the MAX7219 range, 0 to 15, that the API accepts.
 - `FONT_TEST_STEP_MS` is how long each step of the font test (section 3.9) is shown.
+- `RTC_RESYNC_INTERVAL_MS` is how often the system clock is re-read from the RTC while
+  NTP is not providing time. `NTP_STALE_MS` is the age of the last NTP sync after which NTP
+  counts as lost. `RTC_MIN_YEAR` and `RTC_MAX_YEAR` are the years the RTC must show to
+  count as set (section 3.10).
 
 The hardware settings come next:
 
@@ -238,10 +258,11 @@ The status words and the clock run at most every 50 ms, so a change of second re
 within 50 ms of the tick. `millis()` returns the time since boot.
 Subtracting avoids problems when the counter wraps.
 
-Before the clock is synced, it shows a status word:
+Until there is a valid time (from the RTC or from NTP), it shows a status word.
+`timeValid()` is true for either source (section 3.10):
 
 ```cpp
-  if (!timeSynced) {
+  if (!timeValid()) {
     if (strlen(WIFI_SSID) == 0)            showText("WIFI?");  // no credentials set
     else if (WiFi.status() != WL_CONNECTED) showText("WIFI");
     else                                    showText("NTP");
@@ -250,14 +271,17 @@ Before the clock is synced, it shows a status word:
 ```
 
 - `WIFI?` means no SSID is set in `secrets.h`.
-- `WIFI` means the SSID is set but the device is not connected.
-- `NTP` means WiFi is up but the time has not been synced yet.
+- `WIFI` means the SSID is set, the device is not connected, and there is no valid time.
+- `NTP` means WiFi is up, but there is no valid time yet (no RTC time and no NTP sync).
+
+With a valid RTC, the clock shows from boot, so these words are seen only while
+there is no time at all.
 
 A scrolling WiFi message takes priority over these words. `serviceFontTest()` and
 `serviceScroll()` run first in `updateDisplay()`, so the status words and the clock
 wait until the font test and the scroll are done (see sections 3.8 and 3.9).
 
-Once synced, it formats the time. It redraws only when the key changes, and
+Once there is a valid time, it formats the time. It redraws only when the key changes, and
 the key depends on the format:
 
 ```cpp
@@ -441,7 +465,8 @@ bool saveBrightness(uint8_t value) {
 
 ### 3.5 REST API
 
-The API has six endpoints. Each one returns JSON.
+The API has nine endpoints. Each one returns JSON. The last four are GET endpoints that
+report state (`/ping`, `/time`, `/rtc`, `/status`).
 
 | Method and path | Purpose | Success |
 |-----------------|---------|---------|
@@ -450,7 +475,10 @@ The API has six endpoints. Each one returns JSON.
 | `POST /setformat` with `{"seconds": true}` or `{"seconds": false}` | Set and save the display format (`HHMM` or seconds mode) | 200 |
 | `POST /setbrightness` with `{"brightness": 0-15}` | Set and save the brightness | 200 |
 | `POST /testfont` | Start the 20 s font test (any body is ignored) | 200 |
-| `GET /ping` | Check the device is alive, with uptime, sync state, time, format and brightness | 200 |
+| `GET /ping` | Check the device is alive, with uptime, sync state, time source, time, format and brightness | 200 |
+| `GET /time` | UTC and local time with the time source; 503 when there is no valid time | 200 / 503 |
+| `GET /rtc` | DS3231 state: valid flag, RTC time, drift, temperature, battery check; 503 when the RTC is not found | 200 / 503 |
+| `GET /status` | Health: uptime, heap, reset reason, WiFi, time source, RTC and NTP server counters | 200 |
 
 #### Building responses
 
@@ -674,16 +702,17 @@ void handlePing() {
   doc["ok"]       = true;
   doc["uptime_s"] = millis() / 1000;
   doc["synced"]   = (bool)timeSynced;
+  doc["source"]   = timeSourceName();   // "rtc", "ntp" or "none"
   doc["tz"]       = currentTz;
   doc["seconds"]  = showSeconds;
   doc["brightness"] = brightness;
 ```
 
-`/ping` reports uptime, whether NTP has synced, the timezone, the display format (`seconds`) and the brightness. If the clock
-is synced, it adds the local time as an ISO-style string. If not, `time` is `null`:
+`/ping` reports uptime, whether NTP has synced, the time source (`source`), the timezone, the display format (`seconds`) and the brightness. If the clock
+has a valid time (from the RTC or NTP), it adds the local time as an ISO-style string. If not, `time` is `null`:
 
 ```cpp
-  if (timeSynced) {
+  if (timeValid()) {
     time_t now = time(nullptr);
     struct tm local;
     localtime_r(&now, &local);
@@ -691,11 +720,116 @@ is synced, it adds the local time as an ISO-style string. If not, `time` is `nul
     strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%S", &local);
     doc["time"] = iso;          // local time, e.g. "2026-12-06T14:30:05"
   } else {
-    doc["time"] = nullptr;      // not synced with NTP yet
+    doc["time"] = nullptr;      // no valid time yet (no RTC time, no NTP sync)
   }
   sendJson(200, doc);
 }
 ```
+
+#### `handleTime()`: UTC, local time and source
+
+```cpp
+void handleTime() {
+  JsonDocument doc;
+  if (!timeValid()) {
+    doc["ok"]     = false;
+    doc["error"]  = "time not available (no NTP sync and RTC not valid)";
+    doc["source"] = "none";
+    sendJson(503, doc);
+    return;
+  }
+  struct timeval tv;
+  gettimeofday(&tv, nullptr);
+  char utc[24], local[32];
+  formatUtc(tv.tv_sec, utc, sizeof(utc));
+  formatLocal(tv.tv_sec, local, sizeof(local));
+  doc["ok"]      = true;
+  doc["unix"]    = (int64_t)tv.tv_sec;
+  doc["unix_ms"] = (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+  doc["utc"]     = utc;
+  doc["local"]   = local;
+  doc["tz"]      = currentTz;
+  doc["source"]  = timeSourceName();
+  ...
+}
+```
+
+- `formatUtc()` writes `2026-12-08T17:28:33Z`. `formatLocal()` writes the same
+  time with the offset of the saved timezone, for example `2026-12-08T22:58:33+05:30`.
+  The offset comes from the difference between `localtime_r()` and `gmtime_r()`,
+  because newlib's `%z` is not reliable here.
+- `unix_ms` includes the microseconds, so a client can compare it with its own clock.
+- `last_ntp_sync_s` is the number of seconds since the last NTP sync, or `null`
+  if NTP has not synced this boot. A clock running from the RTC shows `source`
+  `rtc` and `last_ntp_sync_s` `null`.
+- Without a valid time the reply is 503 with `"source": "none"`.
+
+#### `handleRtc()`: DS3231 state
+
+```cpp
+void handleRtc() {
+  if (!rtcPresent) {
+    sendError(503, "RTC not found on I2C (check SDA=D2, SCL=D1)");
+    return;
+  }
+  JsonDocument doc;
+  bool lost = rtc.lostPower();
+  DateTime t = rtc.now();
+  bool valid = !lost && rtcYearOk(t);
+  doc["ok"]    = true;
+  doc["valid"] = valid;
+  ...
+  doc["temperature_c"] = rtc.getTemperature();
+  JsonObject bat = doc["battery"].to<JsonObject>();
+  bat["status"] = (rtcOsfAtBoot || lost) ? "check" : "ok";
+  bat["oscillator_stopped_at_boot"] = rtcOsfAtBoot;
+  bat["oscillator_stopped_now"]     = lost;
+  ...
+  doc["writes"] = rtcWriteCount;
+  sendJson(200, doc);
+}
+```
+
+- `valid` is true only when the oscillator never stopped and the year is 2025 to 2099.
+  Otherwise `utc`, `unix` and `drift_s` are `null`.
+- `drift_s` is the RTC time minus `time(nullptr)`. A positive value means the RTC is ahead.
+  It is `null` if the system clock has no valid time.
+- `battery.status` is `check` when the oscillator stopped at boot or stops now. The
+  DS3231 cannot read its cell voltage, so this is the only battery signal the firmware
+  has. `rtcOsfAtBoot` is saved at boot because the first NTP write clears the flag.
+- `last_write_s` and `writes` describe the RTC writes since boot. The writes come from
+  `serviceRtc()` (section 3.10).
+
+#### `handleStatus()`: health check
+
+```cpp
+void handleStatus() {
+  JsonDocument doc;
+  doc["ok"]             = true;
+  doc["uptime_s"]       = millis() / 1000;
+  doc["reset_reason"]   = ESP.getResetReason();
+  doc["free_heap"]      = ESP.getFreeHeap();
+  doc["heap_frag_pct"]  = ESP.getHeapFragmentation();
+  ...
+  JsonObject t = doc["time"].to<JsonObject>();
+  t["valid"]      = timeValid();
+  t["source"]     = timeSourceName();
+  t["ntp_synced"] = (bool)timeSynced;
+  ...
+  JsonObject r = doc["rtc"].to<JsonObject>();
+  r["present"] = rtcPresent;
+  r["valid"]   = rtcPresent && rtcValidNow();
+  JsonObject n = doc["ntp_server"].to<JsonObject>();
+  n["port"]     = NTP_SERVER_PORT;
+  n["requests"] = ntpRequests;
+  n["replies"]  = ntpReplies;
+  sendJson(200, doc);
+}
+```
+
+`/status` is for health checks. It does not include the SSID or the IP address. Its
+`rtc.valid` runs `rtcValidNow()`, which reads the RTC over I2C. The `ntp_server`
+counters are described in section 3.11.
 
 #### `handleNotFound()`: 404 or 405
 
@@ -706,7 +840,8 @@ void handleNotFound() {
       uri == "/setformat" || uri == "/setformat/" ||
       uri == "/setbrightness" || uri == "/setbrightness/" || uri == "/testfont" || uri == "/testfont/") {
     sendError(405, "method not allowed, use POST");
-  } else if (uri == "/ping" || uri == "/ping/") {
+  } else if (uri == "/ping" || uri == "/ping/" || uri == "/time" || uri == "/time/" ||
+             uri == "/rtc" || uri == "/rtc/" || uri == "/status" || uri == "/status/") {
     sendError(405, "method not allowed, use GET");
   } else {
     sendError(404, "not found");
@@ -725,6 +860,12 @@ void setupApi() {
   server.enableCORS(true);   // Access-Control-Allow-Origin: * on every response (Swagger UI)
   server.on("/ping",     HTTP_GET,  handlePing);
   server.on("/ping/",    HTTP_GET,  handlePing);
+  server.on("/time",     HTTP_GET,  handleTime);
+  server.on("/time/",    HTTP_GET,  handleTime);
+  server.on("/rtc",      HTTP_GET,  handleRtc);
+  server.on("/rtc/",     HTTP_GET,  handleRtc);
+  server.on("/status",   HTTP_GET,  handleStatus);
+  server.on("/status/",  HTTP_GET,  handleStatus);
   server.on("/settz",    HTTP_POST, handleSetTz);
   server.on("/settz/",   HTTP_POST, handleSetTz);
   server.on("/resettz",  HTTP_POST, handleResetTz);
@@ -736,7 +877,8 @@ void setupApi() {
   server.on("/testfont",  HTTP_POST, handleTestFont);
   server.on("/testfont/", HTTP_POST, handleTestFont);
   // Preflight for all API paths (OPTIONS on unknown paths still gets 404 from handleNotFound).
-  const char* const apiPaths[] = {"/ping", "/ping/", "/settz", "/settz/",
+  const char* const apiPaths[] = {"/ping", "/ping/", "/time", "/time/", "/rtc", "/rtc/",
+                                  "/status", "/status/", "/settz", "/settz/",
                                   "/resettz", "/resettz/", "/setformat", "/setformat/",
                                   "/setbrightness", "/setbrightness/", "/testfont", "/testfont/"};
   for (const char* path : apiPaths) server.on(path, HTTP_OPTIONS, handlePreflight);
@@ -778,7 +920,8 @@ The loop registers that handler for every API path, with and without a trailing 
 the same as the real routes:
 
 ```cpp
-  const char* const apiPaths[] = {"/ping", "/ping/", "/settz", "/settz/",
+  const char* const apiPaths[] = {"/ping", "/ping/", "/time", "/time/", "/rtc", "/rtc/",
+                                  "/status", "/status/", "/settz", "/settz/",
                                   "/resettz", "/resettz/", "/setformat", "/setformat/",
                                   "/setbrightness", "/setbrightness/", "/testfont", "/testfont/"};
   for (const char* path : apiPaths) server.on(path, HTTP_OPTIONS, handlePreflight);
@@ -808,6 +951,12 @@ void handleWifi() {
     Serial.printf("WiFi connected, IP %s\n", WiFi.localIP().toString().c_str());
     everConnected = true;
     failureMode   = false;
+    failureKind   = MSG_NONE;
+    failArmed     = false;
+    if (!ntpUdpStarted) {
+      ntpUdp.begin(NTP_SERVER_PORT);               // survives reconnects, so only once
+      ntpUdpStarted = true;
+    }
     char text[sizeof(msgBuf)];                     // not msgBuf: it may be scrolling right now
     snprintf(text, sizeof(text), "WiFi connected!  IP %s  or %s.local",
              WiFi.localIP().toString().c_str(), HOSTNAME);
@@ -823,6 +972,10 @@ state with `wasConnected` to find the moment the connection comes up. That
 transition is the only time the sketch starts NTP. Each pass also reports the reason
 while disconnected (every 5 s, see below) and calls `wifiMessages()` to choose the
 scroll (section 3.8).
+
+The same branch opens UDP port 123 for the NTP server (section 3.11). It runs once,
+because the UDP socket survives WiFi reconnects. `failArmed` is reset so the failure
+message plays again if the connection is lost and later fails.
 
 `configTime()` starts SNTP with the servers and the current timezone. It is
 called at the moment WiFi comes up, not in `setup()`. The comment explains why:
@@ -898,19 +1051,32 @@ const char* wifiStatusText(wl_status_t s) {
 
     The boot line shows all three settings, for example `TZ: IST-5:30, format: HHMM, brightness: 1`.
 
-3. **Time callback and local timezone.** The callback sets `timeSynced` when
-   NTP delivers a time. `setTZ()` applies the timezone so local time is right
-   from the start. SNTP is not started here.
+3. **RTC.** `setupRtc()` runs before WiFi, so a valid RTC shows the time within
+   about a second of boot. It blocks for at most about 1.1 s while it waits for
+   a second edge. Section 3.10 explains it.
+
+    ```cpp
+    setupRtc();                 // before WiFi: a valid RTC makes the clock show right away
+    ```
+
+4. **Time callback and local timezone.** The callback sets `timeSynced` and the time
+   source when NTP delivers a time, and asks `loop()` to write the RTC. `setTZ()`
+   applies the timezone so local time is right from the start. SNTP is not started here.
 
     ```cpp
     settimeofday_cb([](bool fromSntp) {
-      if (fromSntp && !timeSynced) Serial.println(F("NTP: first sync done"));
-      if (fromSntp) timeSynced = true;
+      if (!fromSntp) return;                     // our own settimeofday (RTC load)
+      if (!timeSynced) Serial.println(F("NTP: first sync done"));
+      timeSynced        = true;
+      timeSource        = SRC_NTP;
+      lastNtpSyncMs     = millis();
+      rtcWritePendingMs = millis();
+      rtcWritePending   = true;                  // I2C happens in loop(), not in the SNTP/lwIP context
     });
     setTZ(currentTz.c_str());   // SNTP itself is started in handleWifi() once WiFi is up
     ```
 
-4. **WiFi.** Credentials come from `secrets.h`. If `WIFI_SSID` is empty, the
+5. **WiFi.** Credentials come from `secrets.h`. If `WIFI_SSID` is empty, the
    sketch prints a hint instead of connecting.
 
    Modem sleep is turned off with `WiFi.setSleepMode(WIFI_NONE_SLEEP)`. Modem
@@ -929,7 +1095,7 @@ const char* wifiStatusText(wl_status_t s) {
     WiFi.setAutoReconnect(true);
     ```
 
-5. **API.** `setupApi()` registers the routes and starts the server.
+6. **API.** `setupApi()` registers the routes and starts the server.
 
 `loop()` runs over and over. Each pass does three things:
 
@@ -937,12 +1103,17 @@ const char* wifiStatusText(wl_status_t s) {
 void loop() {
   handleWifi();
   server.handleClient();
+  serviceRtc();
+  serviceNtpServer();
   updateDisplay();
 }
 ```
 
 - `handleWifi()` watches the connection, starts NTP and mDNS, and services mDNS.
 - `server.handleClient()` handles any waiting HTTP request.
+- `serviceRtc()` does the RTC write that follows an NTP sync, and the hourly
+  RTC-to-system re-sync while NTP is down. It never blocks (section 3.10).
+- `serviceNtpServer()` answers up to four NTP requests per pass (section 3.11).
 - `updateDisplay()` refreshes the matrix, at most every 50 ms.
 
 Nothing in `loop()` blocks for long, so the web server and display stay responsive.
@@ -969,7 +1140,7 @@ uint8_t msgPriority(MsgKind k) {
     default:                                                     return 255;
   }
 }
-char    msgBuf[128];             // must outlive the scroll: Parola keeps the pointer
+char    msgBuf[160];             // must outlive the scroll: Parola keeps the pointer
 MsgKind activeMsg  = MSG_NONE;   // MSG_NONE = no scroll running, clock/status words are drawn
 bool    msgLoop    = false;      // restart the scroll when it ends
 ```
@@ -993,7 +1164,7 @@ message, and a lost message beats the no-credentials message.
 #### Why msgBuf is a global
 
 ```cpp
-char    msgBuf[128];             // must outlive the scroll: Parola keeps the pointer
+char    msgBuf[160];             // must outlive the scroll: Parola keeps the pointer
 ```
 
 `displayText()` is given the address of `msgBuf`. It does not copy the text.
@@ -1094,17 +1265,16 @@ branch. It decides which message, if any, should show.
 void wifiMessages(wl_status_t status, bool connected) {
   if (connected) return;
   if (strlen(WIFI_SSID) == 0) {
-    startScroll(MSG_NOCREDS, "No WiFi set - edit include/secrets.h and re-upload", true);
+    playFailure(MSG_NOCREDS);
     return;
   }
-  char text[sizeof(msgBuf)];
   if (everConnected) {
-    // Lost: once and then every WIFI_LOST_REPEAT_MS while the clock runs; loop if never synced.
+    // Lost: once and then every WIFI_LOST_REPEAT_MS while the clock runs; loop if there is no time.
     if (activeMsg != MSG_NONE || fontTestActive) return;   // re-evaluated after the font test
-    if (!timeSynced || !lostArmed || millis() - lastLostMs >= WIFI_LOST_REPEAT_MS) {
+    if (!timeValid() || !lostArmed || millis() - lastLostMs >= WIFI_LOST_REPEAT_MS) {
       lostArmed = true;
       lastLostMs = millis();
-      startScroll(MSG_LOST, "WiFi lost - reconnecting... (reboot if it persists)", !timeSynced);
+      startScroll(MSG_LOST, "WiFi lost - reconnecting... (reboot if it persists)", !timeValid());
     }
     return;
   }
@@ -1114,15 +1284,10 @@ void wifiMessages(wl_status_t status, bool connected) {
   if (!failureMode && !definitive && millis() - wifiBeginMs < WIFI_CONNECT_TIMEOUT_MS) return;
   if (!failureMode || definitive) {                // keep the last definitive reason, don't flap
     failureMode = true;
-    if (status == WL_NO_SSID_AVAIL) {
-      snprintf(text, sizeof(text), "WiFi failed: network %s not found - check SSID (2.4 GHz only) and reboot", WIFI_SSID);
-      startScroll(MSG_FAIL_NOSSID, text, true);
-    } else if (status == WL_WRONG_PASSWORD) {
-      startScroll(MSG_FAIL_PASSWORD, "WiFi failed: wrong password - check password and reboot", true);
-    } else {
-      startScroll(MSG_FAIL_GENERIC, "WiFi failed - check SSID / password and reboot", true);
-    }
+    failureKind = status == WL_NO_SSID_AVAIL ? MSG_FAIL_NOSSID :
+                  status == WL_WRONG_PASSWORD ? MSG_FAIL_PASSWORD : MSG_FAIL_GENERIC;
   }
+  playFailure(failureKind);
 }
 ```
 
@@ -1130,10 +1295,11 @@ The decision flow:
 
 1. **Connected:** return. The connected message is started in `handleWifi()`,
    not here.
-2. **No SSID:** start the no-credentials message. It loops.
+2. **No SSID:** `playFailure(MSG_NOCREDS)`. With no valid time it loops. Otherwise it
+   plays once, then every 60 s (see the failure text subsection below).
 3. **Already connected once (`everConnected`):** this is the lost branch.
    - If any message is running, or the font test is, return.
-   - Start the lost message when the time was never synced (it loops), when
+   - Start the lost message when there is no valid time (it loops), when
      `lostArmed` is false, or when `WIFI_LOST_REPEAT_MS` has passed since the last
      start. `handleWifi()` sets `lostArmed` to false when the link drops, so the
      message plays at once:
@@ -1163,6 +1329,12 @@ connected message:
 ```cpp
     everConnected = true;
     failureMode   = false;
+    failureKind   = MSG_NONE;
+    failArmed     = false;
+    if (!ntpUdpStarted) {
+      ntpUdp.begin(NTP_SERVER_PORT);               // survives reconnects, so only once
+      ntpUdpStarted = true;
+    }
     char text[sizeof(msgBuf)];                     // not msgBuf: it may be scrolling right now
     snprintf(text, sizeof(text), "WiFi connected!  IP %s  or %s.local",
              WiFi.localIP().toString().c_str(), HOSTNAME);
@@ -1171,6 +1343,60 @@ connected message:
 
 Because `MSG_CONNECTED` has the highest priority, it replaces a looping failure
 or lost message.
+
+#### `failureText()` and `playFailure()`: the no-time suffix and repeats
+
+Failure messages now depend on whether the clock has a time. `failureText()` builds the
+text, and `playFailure()` decides how often it plays:
+
+```cpp
+void failureText(MsgKind kind, char* out, size_t n) {
+  switch (kind) {
+    case MSG_NOCREDS:
+      strlcpy(out, "No WiFi set - edit include/secrets.h and re-upload", n);
+      break;
+    case MSG_FAIL_NOSSID:
+      snprintf(out, n, "WiFi failed: network %s not found - check SSID (2.4 GHz only) and reboot", WIFI_SSID);
+      break;
+    case MSG_FAIL_PASSWORD:
+      strlcpy(out, "WiFi failed: wrong password - check password and reboot", n);
+      break;
+    default:
+      strlcpy(out, "WiFi failed - check SSID / password and reboot", n);
+      break;
+  }
+  if (!timeValid()) strlcat(out, rtcPresent ? "  -  No time: RTC not set" : "  -  No time: RTC not found", n);
+}
+
+void playFailure(MsgKind kind) {
+  if (activeMsg == kind) return;
+  char text[sizeof(msgBuf)];
+  if (!timeValid()) {
+    failureText(kind, text, sizeof(text));
+    startScroll(kind, text, true);                 // no time: loop
+    return;
+  }
+  if (activeMsg != MSG_NONE || fontTestActive) return;   // re-evaluated after the font test
+  if (!failArmed || millis() - lastFailMs >= WIFI_LOST_REPEAT_MS) {
+    failArmed  = true;
+    lastFailMs = millis();
+    failureText(kind, text, sizeof(text));
+    startScroll(kind, text, false);                // clock running: once, then every 60 s
+  }
+}
+```
+
+- The suffix is added only when `timeValid()` is false. `rtcPresent` picks the wording:
+  `RTC not set` means the module was found but its time is not valid, and
+  `RTC not found` means the module did not answer on I2C.
+- With no time, the message loops, so it is the only thing on the matrix. With a
+  valid time (from the RTC, or NTP after an outage), the message plays once. It
+  repeats every `WIFI_LOST_REPEAT_MS` (60 s), so the clock is not hidden for long.
+- `failArmed` is cleared when WiFi connects (section 3.6), so the next failure plays
+  again straight away.
+- `wifiMessages()` calls `playFailure()` for the no-credentials message, the first-connect
+  failure messages and the status-based choice. It no longer calls `startScroll()`
+  with fixed text for these.
 
 #### Serial lines
 
@@ -1269,6 +1495,309 @@ void serviceFontTest() {
 While the test runs, `updateDisplay()` calls only `serviceFontTest()` and returns, so
 the clock and the scrolls are paused. `startScroll()` drops new messages, and
 `wifiMessages()` holds the lost message back (section 3.8).
+
+### 3.10 Time sources and the RTC
+
+#### The time-source model
+
+The clock can get its time from the DS3231 or from NTP. The global `timeSource`
+records which one is in use now:
+
+```cpp
+enum TimeSource : uint8_t { SRC_NONE, SRC_RTC, SRC_NTP };
+volatile TimeSource timeSource = SRC_NONE;
+bool timeValid() { return timeSource != SRC_NONE; }
+```
+
+- `SRC_NONE`: no valid time. The display shows a status word or a failure message,
+  and `/time` returns 503.
+- `SRC_RTC`: the system clock was set from the DS3231, and NTP is not providing time.
+- `SRC_NTP`: the system clock was set by the last NTP sync, and that sync is recent.
+
+`timeValid()` is true for either of the last two. The source name in the JSON
+(`timeSourceName()`) is `none`, `rtc` or `ntp`.
+
+These globals work with the source:
+
+- `timeSynced` is true once NTP has synced at least once this boot. It never goes back to false.
+- `lastNtpSyncMs` is the `millis()` value at the last NTP sync. `NTP_STALE_MS` is
+  measured from it.
+- `lastRtcLoadMs` is the `millis()` value at the last RTC-to-system load. The NTP
+  server uses it as its reference time when the source is `rtc`.
+
+The `volatile` qualifier is needed because the NTP callback changes `timeSource`
+from the lwIP context, not from `loop()`.
+
+| Event | `timeSource` afterwards |
+|-------|-------------------------|
+| Boot, RTC found and valid | `SRC_RTC` (`setupRtc()`) |
+| Boot, RTC not found or not valid | `SRC_NONE` |
+| NTP sync (the callback), any time | `SRC_NTP` |
+| Hourly re-sync from the RTC, while the source is `SRC_RTC` | stays `SRC_RTC` |
+| Hourly re-sync from the RTC, while NTP is stale (no sync for more than 2 h) | `SRC_RTC` |
+| Hourly check while NTP is fresh | no re-sync, stays `SRC_NTP` |
+
+#### `setupRtc()`: load the RTC at boot
+
+`setupRtc()` runs in `setup()` before WiFi starts. It is the only blocking part
+of the RTC code, and it blocks for at most about 1.1 s.
+
+```cpp
+void setupRtc() {
+  Wire.begin(D2, D1);                            // SDA = D2, SCL = D1
+  rtcPresent = rtc.begin(&Wire);
+  if (!rtcPresent) {
+    Serial.println(F("RTC: not found (check SDA=D2, SCL=D1)"));
+    return;
+  }
+  rtc.disable32K();                              // 32K and SQW pins are unused: saves backup-cell current
+  rtc.writeSqwPinMode(DS3231_OFF);
+  ...
+  rtcOsfAtBoot = rtc.lostPower();                // remembered: the first NTP write clears the flag
+  DateTime t = rtc.now();
+  lastRtcReadMs = millis();
+  if (rtcOsfAtBoot) {
+    Serial.println(F("RTC: lost power (oscillator stopped) - time invalid, waiting for NTP"));
+    return;
+  }
+  if (!rtcYearOk(t)) {
+    Serial.printf("RTC: time not set (year %d) - waiting for NTP\n", (int)t.year());
+    return;
+  }
+  rtcValidAtBoot = true;
+  uint8_t sec = t.second();
+  uint32_t start = millis();
+  while (millis() - start < 1100) {              // second edge for accuracy
+    yield();
+    DateTime n = rtc.now();
+    if (n.second() != sec) { t = n; break; }
+  }
+  setSystemTime(t.unixtime());
+  timeSource    = SRC_RTC;
+  lastRtcLoadMs = millis();
+  ...
+}
+```
+
+- `Wire.begin(D2, D1)` puts the I2C bus on D2 (SDA) and D1 (SCL). `rtc.begin()` returns
+  false when nothing answers at the DS3231 address, and the clock then runs NTP-only.
+- The 32K output and the SQW pin are turned off. Neither is wired, and both draw
+  current from the backup cell.
+- The RTC is read only when the oscillator-stop flag is clear and the year is in
+  the valid range (`RTC_MIN_YEAR` to `RTC_MAX_YEAR`). Otherwise it stays unused and
+  the clock waits for NTP.
+- The loop waits for the RTC seconds to change, so the system clock starts on a second
+  edge. That is why the clock appears within about a second of boot.
+- `RTC_TEST_CLEAR` is a build flag, not a constant in the file. When it is defined,
+  `setupRtc()` writes 2000-01-01 to the RTC before the checks. Use it only for tests
+  (see the README). Build with `PLATFORMIO_BUILD_FLAGS=-DRTC_TEST_CLEAR`.
+
+Serial lines from `setupRtc()`:
+
+```
+RTC: time loaded, 2026-12-08T17:28:33Z
+RTC: lost power (oscillator stopped) - time invalid, waiting for NTP
+RTC: time not set (year 2000) - waiting for NTP
+RTC: not found (check SDA=D2, SCL=D1)
+```
+
+#### The NTP callback: request the RTC write
+
+The `settimeofday_cb()` callback (section 3.7) only sets flags. The I2C write
+happens in `loop()`, so it never runs in the lwIP context:
+
+```cpp
+settimeofday_cb([](bool fromSntp) {
+  if (!fromSntp) return;                       // our own settimeofday (RTC load)
+  if (!timeSynced) Serial.println(F("NTP: first sync done"));
+  timeSynced        = true;
+  timeSource        = SRC_NTP;
+  lastNtpSyncMs     = millis();
+  rtcWritePendingMs = millis();
+  rtcWritePending   = true;                    // I2C happens in loop(), not in the SNTP/lwIP context
+});
+```
+
+`setSystemTime()` calls `settimeofday()` with `fromSntp` false, so the callback
+returns at once. That is how the RTC load does not set `timeSynced`, and does not
+trigger a write back to the RTC.
+
+#### `serviceRtc()`: write after NTP, re-sync from the RTC
+
+`serviceRtc()` runs on every `loop()` pass. It does two things, and neither blocks.
+
+**1. Write after an NTP sync.** The RTC is written only just after a second
+boundary, so the value written is off by well under a second:
+
+```cpp
+void serviceRtc() {
+  if (!rtcPresent) return;
+  uint32_t nowMs = millis();
+
+  if (rtcWritePending) {
+    struct timeval tv;
+    gettimeofday(&tv, nullptr);
+    // Write just after a second boundary so the RTC is off by well under a second.
+    if (tv.tv_usec < 20000 || nowMs - rtcWritePendingMs > 1500) {
+      rtc.adjust(DateTime((uint32_t)tv.tv_sec));
+      rtcWritePending = false;
+      lastRtcWriteMs  = nowMs;
+      rtcWriteCount++;
+      Serial.println(F("RTC: updated from NTP"));
+    }
+    return;
+  }
+  ...
+}
+```
+
+- The write waits until the microseconds part is under 20 ms (just after a second
+  edge). If that does not happen within 1.5 s, it writes anyway.
+- `rtc.adjust()` also clears the oscillator-stop flag, which is why the boot value is
+  saved in `rtcOsfAtBoot` first.
+
+**2. Hourly re-sync from the RTC.** While NTP is down, the system clock is read from
+the RTC once an hour, and it is set on a second edge:
+
+```cpp
+  static bool     resyncActive = false;
+  static uint8_t  resyncSec    = 0;
+  static uint32_t resyncStartMs = 0, lastPollMs = 0, lastResyncMs = 0;
+
+  if (!resyncActive) {
+    bool ntpStale = timeSynced && nowMs - lastNtpSyncMs > NTP_STALE_MS;
+    if (nowMs - lastResyncMs < RTC_RESYNC_INTERVAL_MS) return;
+    if (!(timeSource == SRC_RTC || ntpStale)) return;
+    lastResyncMs = nowMs;                        // next try in an hour, whatever happens
+    if (!rtcValidNow()) return;
+    resyncSec     = rtc.now().second();
+    resyncStartMs = lastPollMs = nowMs;
+    resyncActive  = true;
+    return;
+  }
+
+  if (nowMs - lastPollMs < 5) return;            // poll the RTC every 5 ms for the next second edge
+  ...
+  resyncActive = false;
+  if (!rtcYearOk(n) || rtc.lostPower()) return;
+  long drift = (long)n.unixtime() - (long)time(nullptr);
+  setSystemTime(n.unixtime());
+  lastRtcLoadMs = nowMs;
+  if (timeSource == SRC_NTP) timeSource = SRC_RTC;   // NTP is stale, the RTC is the better source now
+  Serial.printf("RTC: system clock re-synced from RTC (drift %ld s)\n", drift);
+```
+
+- The check runs once per `RTC_RESYNC_INTERVAL_MS` (one hour). `lastResyncMs` starts at 0,
+  so the first check is one hour after boot.
+- It runs only when the source is `rtc`, or when NTP is stale (no sync for more than
+  `NTP_STALE_MS`, 2 hours). With a fresh NTP sync, the RTC is not read.
+- The first poll sets `resyncSec`. The code then polls every 5 ms for the next second
+  change, for up to 1.5 s. If no edge comes, it gives up until the next hour.
+- After the edge, the system clock is set from the RTC. `drift` is the RTC minus the
+  system clock before the set, and it is logged. A stale NTP source switches to `rtc`.
+- An RTC that is invalid at this point is not used. The check is retried in an hour.
+
+Serial lines from `serviceRtc()`:
+
+```
+RTC: updated from NTP
+RTC: system clock re-synced from RTC (drift 0 s)
+```
+
+### 3.11 NTP server
+
+`serviceNtpServer()` makes the device an SNTP server on UDP port 123. The socket
+starts when WiFi first connects (section 3.6). Each `loop()` pass handles up to four
+packets, so a burst of requests cannot hold up the display.
+
+```cpp
+void serviceNtpServer() {
+  if (!ntpUdpStarted) return;
+  for (uint8_t i = 0; i < 4; i++) {
+    int len = ntpUdp.parsePacket();
+    if (len <= 0) return;
+    struct timeval rx;
+    gettimeofday(&rx, nullptr);                  // receive timestamp, as early as possible
+    uint8_t req[48];
+    if (len < 48 || ntpUdp.read(req, 48) != 48 || (req[0] & 7) != 3) {
+      ntpUdp.flush();                            // too short or not a client request
+      continue;
+    }
+    ...
+    ntpRequests++;
+    ...
+    ntpUdp.beginPacket(ntpUdp.remoteIP(), ntpUdp.remotePort());
+    ntpUdp.write(p, sizeof(p));
+    ntpUdp.endPacket();
+    ntpReplies++;
+  }
+}
+```
+
+- The receive timestamp is taken before the packet is parsed, so the reply's
+  receive time is as early as possible.
+- Only mode 3 (client) packets of at least 48 bytes are counted and answered. Others are discarded.
+- The reply uses version 3 when the request is version 3, and version 4 for any other version.
+
+#### Packet layout
+
+The reply is 48 bytes, as in RFC 5905. The fields are:
+
+| Bytes | Field | Value in this firmware |
+|-------|-------|------------------------|
+| 0 | LI, VN, Mode | LI 0 (or 3 when no time), VN echoed (3 or 4), Mode 4 (server) |
+| 1 | Stratum | 2 when the source is `ntp`, 3 when it is `rtc`, 0 when there is no time |
+| 2 | Poll | copied from the request |
+| 3 | Precision | -10 (2^-10 s, about 1 ms) |
+| 4 to 7 | Root delay | 0 |
+| 8 to 11 | Root dispersion | 0.01 s plus 15 ppm times the age of the reference, capped at 16 s, in 16.16 fixed point |
+| 12 to 15 | Reference ID | upstream server IP when stratum 2, the ASCII `RTC` when stratum 3, `INIT` when there is no time |
+| 16 to 23 | Reference timestamp | last NTP sync (`lastNtpSyncMs`) or last RTC load (`lastRtcLoadMs`) |
+| 24 to 31 | Origin timestamp | the client's transmit timestamp, copied from the request |
+| 32 to 39 | Receive timestamp | when the request arrived |
+| 40 to 47 | Transmit timestamp | when the reply is sent |
+
+The code that fills the time-dependent fields:
+
+```cpp
+    if (!timeValid()) {
+      p[0] = (3 << 6) | (vn << 3) | 4;           // LI=3 alarm, stratum 0, refid "INIT"
+      memcpy(p + 12, "INIT", 4);
+    } else {
+      p[0] = (0 << 6) | (vn << 3) | 4;
+      uint32_t refMs  = timeSource == SRC_NTP ? lastNtpSyncMs : lastRtcLoadMs;
+      uint32_t ageS   = (millis() - refMs) / 1000;
+      float    disp   = 0.01f + 15e-6f * ageS;
+      ...
+      if (timeSource == SRC_NTP) {
+        p[1] = 2;
+        const ip_addr_t* up = sntp_getserver(0);               // upstream server as reference ID
+        uint32_t ip4 = up ? ip_addr_get_ip4_u32(up) : 0;
+        memcpy(p + 12, &ip4, 4);                               // already in network byte order
+      } else {
+        p[1] = 3;
+        memcpy(p + 12, "RTC", 4);                              // "RTC\0"
+      }
+      putTimestamp(p + 16, (uint32_t)(rx.tv_sec - ageS), 0);   // reference = last sync / RTC load
+      putTimestamp(p + 32, (uint32_t)rx.tv_sec, (uint32_t)rx.tv_usec);   // receive
+      struct timeval tx;
+      gettimeofday(&tx, nullptr);
+      putTimestamp(p + 40, (uint32_t)tx.tv_sec, (uint32_t)tx.tv_usec);   // transmit
+    }
+```
+
+- Times are NTP timestamps: seconds since 1900, with `NTP_UNIX_OFFSET` (2208988800) added to
+  the Unix time. The fraction is the microseconds scaled to 2^32.
+- With no time, the LI bits are 3 (alarm), so the client rejects the reply. Clients
+  that check LI will not set the clock from it.
+- `sntp_getserver(0)` gives the upstream address the core's SNTP client uses. When that is
+  not known, the reference ID is 0.
+
+#### Counters
+
+`ntpRequests` counts valid client requests. `ntpReplies` counts replies sent. Both
+are reported by `GET /status` under `ntp_server`. Every 100 requests, the serial
+monitor prints `NTP server: N requests, M replies`.
 
 ## 4. posix_tz.h walkthrough
 
@@ -1498,4 +2027,9 @@ is six digits in three groups with no visible colon.
 | WiFi connect timeout | `WIFI_CONNECT_TIMEOUT_MS` in `src/main.cpp` | Milliseconds. Default 30000. After this long without a connection (and no definitive failure status), the generic `WiFi failed` message replaces the `WIFI` word. |
 | Lost message repeat | `WIFI_LOST_REPEAT_MS` in `src/main.cpp` | Milliseconds. Default 60000. How often the `WiFi lost` message repeats while the clock keeps running. |
 | Scroll speed | `SCROLL_SPEED_MS` in `src/main.cpp` | Milliseconds per scroll frame. Default 52. A larger value makes the scrolling messages slower. |
+| RTC re-sync interval | `RTC_RESYNC_INTERVAL_MS` in `src/main.cpp` | Milliseconds between checks that set the system clock from the RTC while NTP is down. Default one hour. |
+| NTP stale limit | `NTP_STALE_MS` in `src/main.cpp` | Age of the last NTP sync after which the RTC is used for the re-sync. Default 2 hours. |
+| RTC valid years | `RTC_MIN_YEAR`, `RTC_MAX_YEAR` in `src/main.cpp` | The RTC counts as set only when its year is in this range. Default 2025 to 2099. |
+| RTC pins | `Wire.begin(D2, D1)` in `setupRtc()`, `src/main.cpp` | SDA = D2, SCL = D1. Change only if the wiring changes. |
+| RTC test flag | `-DRTC_TEST_CLEAR` build flag (not in `platformio.ini`) | Writes 2000-01-01 to the RTC at every boot, to test the "RTC not set" messages. Never leave it in a normal build. |
 | Board or USB port settings | `platformio.ini` | For example, `board = d1_mini` for a Wemos D1 mini. |
