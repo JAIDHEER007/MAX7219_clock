@@ -15,6 +15,29 @@ it instead, for example `./serve.sh 9000`.
 Swagger UI loads its CSS and JavaScript from a CDN (`swagger-ui-dist@5`), so the PC needs
 internet access on first load. The spec itself is local.
 
+## Troubleshooting
+
+### Port 8099 already in use (leftover Swagger server)
+
+If `./serve.sh` fails because the port is taken, an earlier server is still running. Find it:
+
+```sh
+ss -tulpn | grep :8099
+```
+
+In the output, `users:(("python3",pid=12345,fd=3))` shows the program and its PID. The `-p`
+column only lists processes you own. The server started by `./serve.sh` runs as your user,
+so no `sudo` is needed.
+
+Stop it with the PID from that line:
+
+```sh
+kill 12345
+```
+
+Use `kill -9 12345` only if the process does not exit. Run `ss -tulpn | grep :8099` again.
+No output means the port is free, so start the server with `./serve.sh` again.
+
 ## Choose the device
 
 The `host` field in the server selector takes either:
