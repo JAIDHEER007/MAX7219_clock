@@ -37,6 +37,10 @@ Earlier runs on the same evening:
 
 ## Test 1: RTC on the backup cell only (no power at all), 5 days
 
+**Started:** 2026-12-08. The RTC was freshly written from NTP at 19:40:12 UTC, using `POST /syncntp` (2 s before 19:40:14 UTC). Then WiFi was turned off from the setup page at about 19:43 UTC, and USB was unplugged.
+
+![Setup page at the start of test 1: WiFi off, time from the RTC, last NTP sync 2 min ago](rtc-test1-start-wifi-off-2026-12-08.png)
+
 **Expected result.**
 - The DS3231 is specified at ±2 ppm from 0 to 40 °C. Over 5 days (432,000 s) that is at most ±0.86 s.
 - At a steady room temperature it usually drifts far less, around ±0.1–0.3 s.
