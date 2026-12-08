@@ -1,19 +1,45 @@
 openapi: 3.0.3
 info:
   title: NTP_time clock API
-  version: 1.1.0
+  version: 1.2.0
   description: |
     The NTP_time sketch is an ESP8266 clock on a MAX7219 4x 8x8 LED matrix. It connects to
     WiFi, gets UTC from NTP (`pool.ntp.org`, `time.google.com`) and shows local time in
     24-hour military format: `HHMM` by default (for example `1430`), or `HH MM SS` in
-    seconds mode. The device is advertised over mDNS as `esp8266clock.local`. It has no web
-    page. This OpenAPI spec, shown in Swagger UI, is the API reference for the device.
+    seconds mode. A DS3231 real-time clock on I2C (SDA = D2, SCL = D1) keeps UTC across
+    power cycles, so the clock can show time before WiFi and NTP are up. The device is
+    advertised over mDNS as `esp8266clock.local`. It has no web page. This OpenAPI spec,
+    shown in Swagger UI, is the API reference for the device.
+
+    ## Read-only time and health endpoints
+
+    `GET /time` is meant for other devices on the LAN: a router, a PC script or another
+    board can read UTC and local time from it. `GET /rtc` shows the DS3231 (time, drift,
+    temperature and a battery check). `GET /status` is a health check (heap, reset reason,
+    WiFi, time source, RTC and the NTP server counters). They do not change any setting.
+
+    ## SNTP server (UDP 123)
+
+    Besides the HTTP API, the clock runs a small SNTP server on UDP port 123. It is not part
+    of this HTTP API and is not listed as an operation. Other devices can use the clock as
+    an NTP source (`esp8266clock.local` or the IP, port 123). Its replies depend on the
+    time source:
+
+    - Time from NTP: stratum 2, the reference ID is the upstream NTP server.
+    - Time from the RTC: stratum 3, the reference ID is `RTC`.
+    - No valid time: leap indicator 3 (alarm), stratum 0, reference ID `INIT`. Clients
+      should not use the reply.
+
+    The request count and the reply count are shown in `GET /status` (`ntp_server`).
 
     ## Quick curl reference
 
     | Operation | curl |
     |-----------|------|
     | `getPing` (GET /ping) | `curl -s http://esp8266clock.local/ping` |
+    | `getTime` (GET /time) | `curl -s http://esp8266clock.local/time` |
+    | `getRtc` (GET /rtc) | `curl -s http://esp8266clock.local/rtc` |
+    | `getStatus` (GET /status) | `curl -s http://esp8266clock.local/status` |
     | `setTimezone` (POST /settz) | `curl -i -X POST http://esp8266clock.local/settz -H 'Content-Type: application/json' -d '{"tz":"IST-5:30"}'` |
     | `resetTimezone` (POST /resettz) | `curl -i -X POST http://esp8266clock.local/resettz` |
     | `setDisplayFormat` (POST /setformat) | `curl -i -X POST http://esp8266clock.local/setformat -H 'Content-Type: application/json' -d '{"seconds":true}'` |
@@ -53,7 +79,8 @@ info:
     - Any path that is not listed returns **404** with `{"ok":false,"error":"not found"}`.
     - `/settz`, `/resettz`, `/setformat`, `/setbrightness` and `/testfont` answer any
       method other than POST with **405** (`method not allowed, use POST`).
-    - `/ping` answers any method other than GET with **405** (`method not allowed, use GET`).
+    - `/ping`, `/time`, `/rtc` and `/status` answer any method other than GET with **405**
+      (`method not allowed, use GET`).
 
     ## CORS (browser access)
 
@@ -61,8 +88,9 @@ info:
     must answer CORS preflight requests. The firmware does this (verified on the device). Its
     behaviour is:
 
-    - An `OPTIONS` preflight on each API path (`/ping`, `/settz`, `/resettz`, `/setformat`,
-      `/setbrightness`, `/testfont`, and their trailing-slash forms) returns **204** with
+    - An `OPTIONS` preflight on each API path (`/ping`, `/time`, `/rtc`, `/status`, `/settz`,
+      `/resettz`, `/setformat`, `/setbrightness`, `/testfont`, and their trailing-slash forms)
+      returns **204** with
       `Access-Control-Allow-Methods: GET, POST, OPTIONS`,
       `Access-Control-Allow-Headers: Content-Type`, `Access-Control-Max-Age: 86400`.
       `OPTIONS` on any other path returns 404.
@@ -76,17 +104,39 @@ info:
 
     - The display shows local time. The timezone is applied with the POSIX TZ string stored
       on the device (default `UTC0`).
+    - At boot, if the DS3231 holds a valid time (its oscillator did not stop and the year is
+      2025 to 2099), the clock loads it into the system clock before WiFi starts. `source` is
+      then `rtc`, and the display shows the time straight away.
     - The first NTP sync starts as soon as WiFi connects (the first request goes out at
-      once), usually a few seconds after power-on. Until then `GET /ping` shows
-      `"synced":false` and `"time":null`, and the display shows `WIFI`, then `NTP`.
-    - The clock re-syncs with NTP every hour (`NTP_SYNC_INTERVAL_MS`). It does not sync only
-      at 00:00 UTC.
+      once), usually a few seconds after power-on. Without a valid RTC time, the display
+      shows `WIFI`, then `NTP`, and `GET /ping` shows `"synced":false`, `"source":"none"`
+      and `"time":null` until the first sync.
+    - After each NTP sync, the RTC is written with the NTP time. The clock re-syncs with NTP
+      every hour (`NTP_SYNC_INTERVAL_MS`). It does not sync only at 00:00 UTC.
+    - While NTP is down, the firmware re-reads the RTC about once an hour. If NTP has not
+      synced for 2 hours, the RTC becomes the time source (`source` changes from `ntp` to
+      `rtc`).
     - If WiFi drops, the clock keeps running on the ESP8266's internal timer. After the
       WiFi reconnects, it requests a fresh sync straight away.
     - A timezone change (`POST /settz`, `POST /resettz`) applies at once. It is done locally
       with the stored offset and needs no NTP fetch.
     - `time` in `GET /ping` is local time in ISO 8601 form without an offset, for example
-      `2026-12-06T14:30:05`.
+      `2026-12-06T14:30:05`. It is `null` only when there is no valid time (no NTP sync and
+      no valid RTC time). `synced` tells whether NTP has synced; the time can be valid from
+      the RTC before that.
+    - `GET /time` gives UTC and local time with the offset, and the source. Its `local`
+      value includes the offset (`+05:30`), unlike `time` in `GET /ping`.
+
+    ## DS3231 RTC
+
+    - I2C: SDA = D2, SCL = D1. The RTC is optional: without it the clock runs as before on
+      NTP only, and `GET /rtc` returns **503**.
+    - The RTC keeps its time on its own battery while the clock is unpowered. The firmware
+      does not store the RTC time in LittleFS.
+    - `GET /rtc` reports `battery.status`. The DS3231 cannot measure its battery voltage.
+      The firmware can only see whether the oscillator stopped. `check` means the clock
+      stopped while unpowered (a dead, missing or new battery), so the time is invalid until
+      it is set again by NTP. `ok` means the oscillator kept running.
 
     ## Persistence
 
@@ -103,9 +153,12 @@ info:
       format or the brightness.
     - `/setformat`, `/setbrightness` and `/settz` changes are written to flash before the
       200 is returned. A flash failure returns 500 and leaves the setting unchanged.
+    - The RTC time is not part of LittleFS persistence (see the DS3231 section above).
 tags:
   - name: Clock
     description: Liveness check, NTP sync state and local time.
+  - name: "Time & RTC"
+    description: Read-only. UTC and local time with the source (for other devices on the LAN), DS3231 state and device health.
   - name: Timezone
     description: Set or reset the POSIX TZ string used for the display.
   - name: Display
@@ -125,11 +178,14 @@ paths:
       summary: Liveness check (uptime, NTP sync, TZ, format, brightness, local time)
       description: |
         Use it to see whether the clock is up, how long it has been running, whether it has
-        synced with NTP, what timezone, display format and brightness are set, and what local
-        time it shows. It has no request body and always returns 200 for a GET request.
+        synced with NTP, where the time comes from (`source`), what timezone, display format
+        and brightness are set, and what local time it shows. It has no request body and
+        always returns 200 for a GET request.
 
         `time` is local time without an offset, for example `2026-12-06T14:30:05`. It is
-        `null` until the clock has synced with NTP (`"synced":false`).
+        present whenever the time is valid, from NTP or from the DS3231 RTC. It is `null`
+        only when there is no valid time (`"source":"none"`). `synced` is `true` only after
+        an NTP sync, so a clock running on the RTC shows `"synced":false` with a `time`.
 
         Quick up/down check from a shell:
 
@@ -150,16 +206,29 @@ paths:
                     ok: true
                     uptime_s: 123
                     synced: true
+                    source: "ntp"
                     tz: "IST-5:30"
                     seconds: true
                     brightness: 5
                     time: "2026-12-06T14:30:05"
-                notSynced:
-                  summary: Booted, WiFi up but no NTP sync yet, default brightness
+                rtcOnly:
+                  summary: Time from the DS3231 at boot, NTP not synced yet, IST timezone
                   value:
                     ok: true
                     uptime_s: 12
                     synced: false
+                    source: "rtc"
+                    tz: "IST-5:30"
+                    seconds: false
+                    brightness: 1
+                    time: "2026-12-06T22:58:33"
+                notSynced:
+                  summary: Booted, WiFi up but no NTP sync and no valid RTC time, default brightness
+                  value:
+                    ok: true
+                    uptime_s: 12
+                    synced: false
+                    source: "none"
                     tz: "UTC0"
                     seconds: false
                     brightness: 1
@@ -173,6 +242,253 @@ paths:
               examples:
                 methodNotAllowed:
                   summary: Non-GET method on /ping
+                  value:
+                    ok: false
+                    error: "method not allowed, use GET"
+  /time:
+    get:
+      tags:
+        - "Time & RTC"
+      operationId: getTime
+      summary: Current time for other devices (UTC, local, source)
+      description: |
+        Returns the current time in three forms: `unix` and `unix_ms` (seconds and
+        milliseconds since 1970-01-01 UTC), `utc` (ISO 8601 with `Z`) and `local` (ISO 8601
+        with the UTC offset, for example `+05:30`). It also gives the timezone in use and the
+        source of the time (`ntp` or `rtc`).
+
+        This endpoint is meant for other devices on the LAN, for example a script, a router
+        or another board that needs the time. It is read-only and needs no request body.
+        It is not an NTP server: use UDP 123 for NTP (see the info description).
+
+        `last_ntp_sync_s` is the number of seconds since the last NTP sync, or `null` if there
+        was no NTP sync since boot (for example when the time came from the RTC).
+
+        When there is no valid time, the response is **503** with `"source":"none"`.
+
+        Quick command: `curl -s http://esp8266clock.local/time`
+      responses:
+        '200':
+          description: The current time. The time is valid, from NTP or from the RTC.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TimeResponse'
+              examples:
+                ntp:
+                  summary: Time from NTP, IST timezone, last sync 31 s ago
+                  value:
+                    ok: true
+                    unix: 1796750913
+                    unix_ms: 1796750913923
+                    utc: "2026-12-08T17:28:33Z"
+                    local: "2026-12-08T22:58:33+05:30"
+                    tz: "IST-5:30"
+                    source: "ntp"
+                    last_ntp_sync_s: 31
+                rtc:
+                  summary: Time from the DS3231 (no NTP sync since boot), UTC timezone
+                  value:
+                    ok: true
+                    unix: 1796750913
+                    unix_ms: 1796750913000
+                    utc: "2026-12-08T17:28:33Z"
+                    local: "2026-12-08T17:28:33+00:00"
+                    tz: "UTC0"
+                    source: "rtc"
+                    last_ntp_sync_s: null
+        '405':
+          description: Any method other than GET on /time returns this. Shown for completeness, because Swagger UI only sends GET.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                methodNotAllowed:
+                  summary: Non-GET method on /time
+                  value:
+                    ok: false
+                    error: "method not allowed, use GET"
+        '503':
+          description: No valid time. There was no NTP sync and the RTC is not valid (missing, lost power or year out of range).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TimeErrorResponse'
+              examples:
+                noTime:
+                  summary: No NTP sync and RTC not valid
+                  value:
+                    ok: false
+                    error: "time not available (no NTP sync and RTC not valid)"
+                    source: "none"
+  /rtc:
+    get:
+      tags:
+        - "Time & RTC"
+      operationId: getRtc
+      summary: DS3231 RTC state (time, drift, temperature, battery check)
+      description: |
+        Reads the DS3231 real-time clock on I2C (SDA = D2, SCL = D1). It shows:
+
+        - `valid`: `true` when the oscillator did not stop and the year is plausible (2025 to 2099).
+        - `utc` and `unix`: the RTC time (`null` when not valid).
+        - `drift_s`: the RTC time minus the system clock, in seconds. `null` when there is no
+          valid system time or the RTC is not valid.
+        - `temperature_c`: the DS3231's temperature sensor, in degrees Celsius.
+        - `battery`: a check of the backup battery. `status` is `ok` or `check`.
+          The DS3231 cannot measure battery voltage, so the firmware only reports whether the
+          oscillator stopped. `check` means the clock stopped while unpowered (a dead, missing
+          or new battery). `oscillator_stopped_at_boot` is the state at boot.
+          `oscillator_stopped_now` is the state now.
+        - `last_write_s`: seconds since the last write of the RTC from NTP, or `null` if the
+          RTC has not been written since boot. `writes`: the number of writes since boot.
+
+        When the RTC is not found on I2C, the response is **503**.
+
+        Quick command: `curl -s http://esp8266clock.local/rtc`
+      responses:
+        '200':
+          description: The RTC state. `valid` is `false` when the RTC is not set or its oscillator stopped; the time fields are then `null`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RtcResponse'
+              examples:
+                valid:
+                  summary: RTC valid, drift 0 s, battery ok, written once from NTP
+                  value:
+                    ok: true
+                    valid: true
+                    utc: "2026-12-08T17:28:33Z"
+                    unix: 1796750913
+                    drift_s: 0
+                    temperature_c: 25
+                    battery:
+                      status: "ok"
+                      oscillator_stopped_at_boot: false
+                      oscillator_stopped_now: false
+                      note: "DS3231 cannot measure battery voltage; 'check' means the clock stopped while unpowered (dead, missing or new battery)"
+                    last_write_s: 31
+                    writes: 1
+                stopped:
+                  summary: Oscillator stopped (battery dead, missing or new), time not valid yet
+                  value:
+                    ok: true
+                    valid: false
+                    utc: null
+                    unix: null
+                    drift_s: null
+                    temperature_c: 25
+                    battery:
+                      status: "check"
+                      oscillator_stopped_at_boot: true
+                      oscillator_stopped_now: true
+                      note: "DS3231 cannot measure battery voltage; 'check' means the clock stopped while unpowered (dead, missing or new battery)"
+                    last_write_s: null
+                    writes: 0
+        '405':
+          description: Any method other than GET on /rtc returns this. Shown for completeness, because Swagger UI only sends GET.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                methodNotAllowed:
+                  summary: Non-GET method on /rtc
+                  value:
+                    ok: false
+                    error: "method not allowed, use GET"
+        '503':
+          description: "The DS3231 was not found on the I2C bus. Check the wiring: SDA = D2, SCL = D1."
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                notFound:
+                  summary: RTC not found on I2C
+                  value:
+                    ok: false
+                    error: "RTC not found on I2C (check SDA=D2, SCL=D1)"
+  /status:
+    get:
+      tags:
+        - "Time & RTC"
+      operationId: getStatus
+      summary: Health check (heap, reset reason, WiFi, time, RTC, NTP server)
+      description: |
+        Device health in one response: uptime, the reason for the last reset (ESP8266 SDK
+        text, for example `External System`), free heap and heap fragmentation, WiFi state
+        and signal strength, the time source, the RTC state and the NTP server counters.
+
+        It does not include the WiFi name (SSID) or the IP address. It always returns 200 for
+        a GET request.
+
+        Quick command: `curl -s http://esp8266clock.local/status`
+      responses:
+        '200':
+          description: Health data. Fields that do not apply are `null` (for example `rssi_dbm` while WiFi is down, or `last_ntp_sync_s` before the first NTP sync).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+              examples:
+                healthy:
+                  summary: WiFi up, time from NTP, RTC valid
+                  value:
+                    ok: true
+                    uptime_s: 32
+                    reset_reason: "External System"
+                    free_heap: 38600
+                    heap_frag_pct: 1
+                    wifi:
+                      connected: true
+                      rssi_dbm: -66
+                    time:
+                      valid: true
+                      source: "ntp"
+                      ntp_synced: true
+                      last_ntp_sync_s: 25
+                    rtc:
+                      present: true
+                      valid: true
+                    ntp_server:
+                      port: 123
+                      requests: 0
+                      replies: 0
+                noRtc:
+                  summary: WiFi down, no time yet, RTC not found
+                  value:
+                    ok: true
+                    uptime_s: 14
+                    reset_reason: "External System"
+                    free_heap: 39120
+                    heap_frag_pct: 2
+                    wifi:
+                      connected: false
+                      rssi_dbm: null
+                    time:
+                      valid: false
+                      source: "none"
+                      ntp_synced: false
+                      last_ntp_sync_s: null
+                    rtc:
+                      present: false
+                      valid: false
+                    ntp_server:
+                      port: 123
+                      requests: 0
+                      replies: 0
+        '405':
+          description: Any method other than GET on /status returns this. Shown for completeness, because Swagger UI only sends GET.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                methodNotAllowed:
+                  summary: Non-GET method on /status
                   value:
                     ok: false
                     error: "method not allowed, use GET"
@@ -727,6 +1043,7 @@ components:
         - ok
         - uptime_s
         - synced
+        - source
         - tz
         - seconds
         - brightness
@@ -743,8 +1060,16 @@ components:
           example: 123
         synced:
           type: boolean
-          description: "`true` once the clock has synced with NTP. `false` until then."
+          description: "`true` once the clock has synced with NTP this boot. `false` until then, also when the time comes from the RTC."
           example: true
+        source:
+          type: string
+          enum:
+            - none
+            - rtc
+            - ntp
+          description: "Where the time comes from. `ntp` after an NTP sync, `rtc` when the time was loaded from the DS3231 (at boot, or when NTP is stale for 2 hours), `none` when there is no valid time."
+          example: "ntp"
         tz:
           type: string
           maxLength: 64
@@ -764,8 +1089,299 @@ components:
           type: string
           nullable: true
           pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$'
-          description: "Local time in ISO 8601 form without an offset, `YYYY-MM-DDTHH:MM:SS`. `null` when `synced` is `false`."
+          description: "Local time in ISO 8601 form without an offset, `YYYY-MM-DDTHH:MM:SS`. Present whenever the time is valid (from NTP or from the RTC). `null` only when `source` is `none`."
           example: "2026-12-06T14:30:05"
+    TimeResponse:
+      type: object
+      description: Body for GET /time. The current time in UTC and local form, with the source.
+      required:
+        - ok
+        - unix
+        - unix_ms
+        - utc
+        - local
+        - tz
+        - source
+        - last_ntp_sync_s
+      properties:
+        ok:
+          type: boolean
+          enum:
+            - true
+          description: Always `true` for a success response.
+          example: true
+        unix:
+          type: integer
+          format: int64
+          description: Seconds since 1970-01-01 UTC.
+          example: 1796750913
+        unix_ms:
+          type: integer
+          format: int64
+          description: Milliseconds since 1970-01-01 UTC.
+          example: 1796750913923
+        utc:
+          type: string
+          pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$'
+          description: UTC time, ISO 8601 with a `Z` suffix.
+          example: "2026-12-08T17:28:33Z"
+        local:
+          type: string
+          pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$'
+          description: Local time in ISO 8601 form with the UTC offset from the timezone in use.
+          example: "2026-12-08T22:58:33+05:30"
+        tz:
+          type: string
+          description: The POSIX TZ string in use.
+          example: "IST-5:30"
+        source:
+          type: string
+          enum:
+            - ntp
+            - rtc
+          description: "Where the time comes from: `ntp` after an NTP sync, `rtc` when it was loaded from the DS3231."
+          example: "ntp"
+        last_ntp_sync_s:
+          type: integer
+          minimum: 0
+          nullable: true
+          description: Seconds since the last NTP sync. `null` if there was no NTP sync since boot.
+          example: 31
+    TimeErrorResponse:
+      type: object
+      description: Body for GET /time when there is no valid time (503). Like the other errors, `ok` is `false`, and this one also gives `source`.
+      required:
+        - ok
+        - error
+        - source
+      properties:
+        ok:
+          type: boolean
+          enum:
+            - false
+          description: Always `false` for an error response.
+          example: false
+        error:
+          type: string
+          description: The error message.
+          example: "time not available (no NTP sync and RTC not valid)"
+        source:
+          type: string
+          enum:
+            - none
+          description: "Always `none` here, because there is no valid time source."
+          example: "none"
+    RtcResponse:
+      type: object
+      description: Body for GET /rtc. The DS3231 time, drift, temperature and the battery check.
+      required:
+        - ok
+        - valid
+        - utc
+        - unix
+        - drift_s
+        - temperature_c
+        - battery
+        - last_write_s
+        - writes
+      properties:
+        ok:
+          type: boolean
+          enum:
+            - true
+          description: Always `true` for a success response (the RTC was found).
+          example: true
+        valid:
+          type: boolean
+          description: "`true` when the oscillator did not stop and the year is 2025 to 2099. When `false`, `utc`, `unix` and `drift_s` are `null`."
+          example: true
+        utc:
+          type: string
+          nullable: true
+          pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$'
+          description: RTC time in UTC, ISO 8601 with a `Z` suffix. `null` when `valid` is `false`.
+          example: "2026-12-08T17:28:33Z"
+        unix:
+          type: integer
+          format: int64
+          nullable: true
+          description: RTC time as seconds since 1970-01-01 UTC. `null` when `valid` is `false`.
+          example: 1796750913
+        drift_s:
+          type: integer
+          format: int64
+          nullable: true
+          description: "RTC time minus the system clock, in seconds (positive means the RTC is ahead). `null` when there is no valid system time or the RTC is not valid."
+          example: 0
+        temperature_c:
+          type: number
+          format: float
+          description: DS3231 temperature sensor, in degrees Celsius.
+          example: 25
+        battery:
+          $ref: '#/components/schemas/BatteryStatus'
+        last_write_s:
+          type: integer
+          minimum: 0
+          nullable: true
+          description: Seconds since the RTC was last written from NTP. `null` if it has not been written since boot.
+          example: 31
+        writes:
+          type: integer
+          minimum: 0
+          description: Number of times the RTC was written from NTP since boot.
+          example: 1
+    BatteryStatus:
+      type: object
+      description: "Backup battery check. The DS3231 cannot measure battery voltage. The firmware only sees whether the oscillator stopped."
+      required:
+        - status
+        - oscillator_stopped_at_boot
+        - oscillator_stopped_now
+        - note
+      properties:
+        status:
+          type: string
+          enum:
+            - ok
+            - check
+          description: "`ok` when the oscillator kept running at boot and now. `check` when it stopped at boot or now, which means the clock stopped while unpowered (dead, missing or new battery)."
+          example: "ok"
+        oscillator_stopped_at_boot:
+          type: boolean
+          description: "`true` when the oscillator had stopped when the firmware read the RTC at boot."
+          example: false
+        oscillator_stopped_now:
+          type: boolean
+          description: "`true` when the oscillator is stopped at the time of the request."
+          example: false
+        note:
+          type: string
+          description: Fixed explanation of the battery check.
+          example: "DS3231 cannot measure battery voltage; 'check' means the clock stopped while unpowered (dead, missing or new battery)"
+    StatusResponse:
+      type: object
+      description: Body for GET /status. Device health. It holds no SSID and no IP address.
+      required:
+        - ok
+        - uptime_s
+        - reset_reason
+        - free_heap
+        - heap_frag_pct
+        - wifi
+        - time
+        - rtc
+        - ntp_server
+      properties:
+        ok:
+          type: boolean
+          enum:
+            - true
+          description: Always `true` for a GET response.
+          example: true
+        uptime_s:
+          type: integer
+          minimum: 0
+          description: Seconds since boot.
+          example: 32
+        reset_reason:
+          type: string
+          description: Reason for the last reset, as text from the ESP8266 SDK.
+          example: "External System"
+        free_heap:
+          type: integer
+          minimum: 0
+          description: Free heap in bytes.
+          example: 38600
+        heap_frag_pct:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: Heap fragmentation in percent.
+          example: 1
+        wifi:
+          type: object
+          required:
+            - connected
+            - rssi_dbm
+          properties:
+            connected:
+              type: boolean
+              description: "`true` when WiFi is connected."
+              example: true
+            rssi_dbm:
+              type: integer
+              nullable: true
+              description: WiFi signal strength in dBm. `null` while WiFi is not connected.
+              example: -66
+        time:
+          type: object
+          required:
+            - valid
+            - source
+            - ntp_synced
+            - last_ntp_sync_s
+          properties:
+            valid:
+              type: boolean
+              description: "`true` when there is a valid time (NTP or RTC)."
+              example: true
+            source:
+              type: string
+              enum:
+                - none
+                - rtc
+                - ntp
+              description: Where the time comes from.
+              example: "ntp"
+            ntp_synced:
+              type: boolean
+              description: "`true` once the clock has synced with NTP this boot."
+              example: true
+            last_ntp_sync_s:
+              type: integer
+              minimum: 0
+              nullable: true
+              description: Seconds since the last NTP sync. `null` if there was none since boot.
+              example: 25
+        rtc:
+          type: object
+          required:
+            - present
+            - valid
+          properties:
+            present:
+              type: boolean
+              description: "`true` when the DS3231 was found on I2C at boot."
+              example: true
+            valid:
+              type: boolean
+              description: "`true` when the RTC is present and its time is valid now (same meaning as `valid` in GET /rtc)."
+              example: true
+        ntp_server:
+          type: object
+          description: Counters of the SNTP server on UDP 123 (not part of the HTTP API).
+          required:
+            - port
+            - requests
+            - replies
+          properties:
+            port:
+              type: integer
+              enum:
+                - 123
+              description: UDP port of the SNTP server.
+              example: 123
+            requests:
+              type: integer
+              minimum: 0
+              description: Client requests received since boot.
+              example: 0
+            replies:
+              type: integer
+              minimum: 0
+              description: Replies sent since boot.
+              example: 0
     OkResponse:
       type: object
       description: Success body for POST /settz, POST /resettz, POST /setformat and POST /setbrightness. It echoes the current settings.
