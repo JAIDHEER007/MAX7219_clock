@@ -28,6 +28,19 @@ clock (RTC) module on the I2C bus.
 D1 and D2 are the I2C bus for the RTC, so keep them free of other wires.
 The DS3231 keeps UTC. The firmware applies the timezone for the display only.
 
+## Setup button: FLASH (GPIO0 / D3)
+
+The on-board FLASH button is wired to GPIO0, labelled D3 on the board. The firmware uses it
+to open and close the WiFi setup hotspot: hold it for 3 seconds (see the README,
+[Setup hotspot](README.md#setup-hotspot)). Nothing is wired to it externally.
+
+| Button | ESP8266 pin | Notes |
+|--------|-------------|-------|
+| FLASH  | D3 (GPIO0)  | On board, pulled up. Keep D3 free of external wiring. |
+
+Do not hold FLASH while pressing RESET. That starts the bootloader instead of the clock.
+Press RESET on its own. An external pull-down on D3 would also hold GPIO0 low at boot.
+
 ## Diagram
 
 ![Wiring diagram: MAX7219 display and DS3231 RTC wired to ESP8266 NodeMCU](docs/wiring.svg)
@@ -48,6 +61,8 @@ header on the other end. Leave DOUT unconnected.
 - **Boot strap pin:** D8 (GPIO15) must be LOW at boot. The board has a
   pull-down on it, and the MAX7219 CS input does not pull it high, so this is
   fine. Just don't add a pull-up to CS.
+- **Setup button pin:** D3 (GPIO0) is the FLASH button, used for the setup hotspot. Keep
+  it free of external wiring (see [Setup button](#setup-button-flash-gpio0--d3)).
 - **RTC power:** The DS3231 runs from 3V3 only. Connect its VCC to the 3V3 pin,
   not to Vin (5 V).
 - **RTC backup battery:** A CR2032 keeps the DS3231 running while the board has
