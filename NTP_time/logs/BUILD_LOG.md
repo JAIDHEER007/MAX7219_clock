@@ -49,7 +49,7 @@
 - Hard reset via RTS after upload. Serial monitor not started (run `~/.platformio/penv/bin/pio device monitor` to see boot output).
 
 ## UPLOAD 2026-12-06 02:58:32
-- Command: `~/.platformio/penv/bin/pio run -d NTP_time -t upload` (run from /home/jaidheer/coding/MAX7219_clock)
+- Command: `~/.platformio/penv/bin/pio run -d NTP_time -t upload` (run from the repo root)
 - Entry: scrolling WiFi status messages (connected + IP/mDNS, failure reasons, lost), written by the Sonnet firmware-coder
 - Result: SUCCESS, 9.5 s (upload stage), hard reset via RTS
 - RAM: `[====      ] 39.0% (used 31944 bytes from 81920 bytes)`
@@ -59,7 +59,7 @@
 
 ## UPLOAD: 2026-12-06 03:04:51
 
-- Command: `~/.platformio/penv/bin/pio run -d NTP_time -t upload` (run from /home/jaidheer/coding/MAX7219_clock)
+- Command: `~/.platformio/penv/bin/pio run -d NTP_time -t upload` (run from the repo root)
 - Change note: CORS for local Swagger UI (enableCORS + OPTIONS 204 preflight on API paths); scroll 10% slower (SCROLL_SPEED_MS 35 -> 39)
 - Result: SUCCESS, 9.49 s (upload stage), hard reset via RTS
 - RAM: `[====      ] 39.2% (used 32088 bytes from 81920 bytes)`
@@ -69,7 +69,7 @@
 
 ## UPLOAD: 2026-12-06 03:06:00
 
-- Command: `~/.platformio/penv/bin/pio run -d NTP_time -t upload` (run from /home/jaidheer/coding/MAX7219_clock)
+- Command: `~/.platformio/penv/bin/pio run -d NTP_time -t upload` (run from the repo root)
 - Change note: scroll a further 25% slower at the user's request (SCROLL_SPEED_MS 39 -> 52)
 - Result: SUCCESS, 12.69 s total, hard reset via RTS
 - RAM: `[====      ] 39.2% (used 32088 bytes from 81920 bytes)`
@@ -84,3 +84,12 @@
 - RAM: 32376 / 81920 bytes (39.5%)
 - Flash: 399203 / 1044464 bytes (38.2%)
 - Change: added POST /setbrightness (0-15, saved in /brightness.txt) and POST /testfont (20 s digit test, both fonts); API.md/sample.md removed in favour of swagger/
+
+## 2026-12-08 11:26:31 — UPLOAD
+
+- Command: `~/.platformio/penv/bin/pio run -d NTP_time -t upload` (run from the repo root)
+- Change: DS3231 RTC support (I2C D2/D1, RTClib), SNTP server on UDP 123, new GET /time, /rtc, /status
+- Result: SUCCESS (upload stage 9.81 s, about 10 s wall clock), hard reset via RTS
+- RAM: `[====      ] 41.3% (used 33868 bytes from 81920 bytes)`
+- Flash: `[====      ] 39.7% (used 415163 bytes from 1044464 bytes)`
+- Serial monitor not started; run `~/.platformio/penv/bin/pio device monitor` to see boot output.
