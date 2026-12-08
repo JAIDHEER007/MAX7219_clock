@@ -1,22 +1,57 @@
 openapi: 3.0.3
 info:
   title: NTP_time clock API
-  version: 1.2.0
+  version: 1.4.0
   description: |
     The NTP_time sketch is an ESP8266 clock on a MAX7219 4x 8x8 LED matrix. It connects to
     WiFi, gets UTC from NTP (`pool.ntp.org`, `time.google.com`) and shows local time in
     24-hour military format: `HHMM` by default (for example `1430`), or `HH MM SS` in
     seconds mode. A DS3231 real-time clock on I2C (SDA = D2, SCL = D1) keeps UTC across
     power cycles, so the clock can show time before WiFi and NTP are up. The device is
-    advertised over mDNS as `esp8266clock.local`. It has no web page. This OpenAPI spec,
-    shown in Swagger UI, is the API reference for the device.
+    advertised over mDNS as `esp8266clock.local`. It has no web page for normal use. During
+    WiFi setup it serves one setup page on its own setup hotspot (see below). This OpenAPI
+    spec, shown in Swagger UI, is the API reference for the device.
 
     ## Read-only time and health endpoints
 
     `GET /time` is meant for other devices on the LAN: a router, a PC script or another
     board can read UTC and local time from it. `GET /rtc` shows the DS3231 (time, drift,
     temperature and a battery check). `GET /status` is a health check (heap, reset reason,
-    WiFi, time source, RTC and the NTP server counters). They do not change any setting.
+    WiFi, time source, RTC and the NTP server counters). `GET /tzlist` is the IANA zone list
+    with POSIX strings for a timezone picker (gzip-compressed JSON). They do not change any
+    setting.
+
+    ## Setup hotspot (WiFi setup)
+
+    The clock has a setup hotspot with the SSID `esp8266clock-setup`. Its password is random,
+    8 digits, and scrolls on the display while the hotspot is open. Hold the FLASH button
+    (GPIO0) for 3 s to open it, and hold it again to close it. The hotspot also opens by
+    itself once per boot when no WiFi settings are stored, or when the first connect has not
+    succeeded after 120 s. It closes after 10 minutes with no station connected, or at once after
+    `POST /closesetup`.
+
+    The endpoints in the "Setup hotspot" tag (`/setupstate`, `/scan`, `/setwifi`,
+    `/wifipower`, `/closesetup`, and the setup page at `GET /`) only work when the request
+    arrives on the hotspot. The server `http://192.168.4.1` in the selector is the hotspot
+    address. To use these operations, join the `esp8266clock-setup` network from the PC
+    (the PC then reaches `192.168.4.1` directly). Elsewhere they return **403** with
+    `"only available on the setup hotspot (hold FLASH 3 s)"`.
+
+    - The stored SSID and password are **never** returned by any endpoint. `GET /setupstate`
+      shows only whether WiFi is configured, and its state.
+    - `POST /setwifi` saves the SSID and password to LittleFS (`/wifi.json`) and starts
+      connecting. The hotspot stays open while it connects. Read the result from
+      `GET /setupstate` (`wifi.state`).
+    - `POST /wifipower` with `enabled: false` turns the WiFi radio off. The clock then runs
+      on the DS3231 RTC, NTP is not used and the device is not reachable on the LAN. Only
+      the hotspot answers, and only while it is open. Turning WiFi on again needs the
+      hotspot, so hold FLASH 3 s and call `POST /wifipower` with `enabled: true`.
+    - Captive portal: on the hotspot, `GET /` serves the setup page (`text/html`). A request
+      for any other host, and the OS connectivity probe paths (for example
+      `/generate_204`, `/hotspot-detect.html`, `/connecttest.txt`, `/ncsi.txt`,
+      `/success.txt`), returns **302** to `http://192.168.4.1/`. Elsewhere, `GET /` and the
+      probe paths return **404** with `{"ok":false,"error":"not found"}`. These probe paths are
+      not separate operations.
 
     ## SNTP server (UDP 123)
 
@@ -40,47 +75,68 @@ info:
     | `getTime` (GET /time) | `curl -s http://esp8266clock.local/time` |
     | `getRtc` (GET /rtc) | `curl -s http://esp8266clock.local/rtc` |
     | `getStatus` (GET /status) | `curl -s http://esp8266clock.local/status` |
-    | `setTimezone` (POST /settz) | `curl -i -X POST http://esp8266clock.local/settz -H 'Content-Type: application/json' -d '{"tz":"IST-5:30"}'` |
+    | `getTzList` (GET /tzlist) | `curl -s --compressed http://esp8266clock.local/tzlist` |
+    | `setTimezone` (POST /settz) | `curl -i -X POST http://esp8266clock.local/settz -H 'Content-Type: application/json' -d '{"tz":"IST-5:30","zone":"Asia/Kolkata"}'` |
     | `resetTimezone` (POST /resettz) | `curl -i -X POST http://esp8266clock.local/resettz` |
     | `setDisplayFormat` (POST /setformat) | `curl -i -X POST http://esp8266clock.local/setformat -H 'Content-Type: application/json' -d '{"seconds":true}'` |
     | `setBrightness` (POST /setbrightness) | `curl -i -X POST http://esp8266clock.local/setbrightness -H 'Content-Type: application/json' -d '{"brightness":1}'` |
     | `testFont` (POST /testfont) | `curl -i -X POST http://esp8266clock.local/testfont` |
+    | `syncNtp` (POST /syncntp) | `curl -i -X POST http://esp8266clock.local/syncntp` |
+    | `getSetupState` (GET /setupstate, hotspot) | `curl -s http://192.168.4.1/setupstate` |
+    | `scanWifi` (GET /scan, hotspot) | `curl -s http://192.168.4.1/scan` |
+    | `setWifi` (POST /setwifi, hotspot) | `curl -i -X POST http://192.168.4.1/setwifi -H 'Content-Type: application/json' -d '{"ssid":"MyNetwork","password":"example-pass"}'` |
+    | `setWifiPower` (POST /wifipower, hotspot) | `curl -i -X POST http://192.168.4.1/wifipower -H 'Content-Type: application/json' -d '{"enabled":false}'` |
+    | `closeSetup` (POST /closesetup, hotspot) | `curl -i -X POST http://192.168.4.1/closesetup` |
 
     Replace `esp8266clock.local` with the device IP (for example `192.168.1.78`) if the
-    name does not resolve.
+    name does not resolve. The `(hotspot)` rows only work from the setup hotspot (see above).
 
     ## Host field
 
     The `host` variable in the server selector takes either the mDNS name
     (`esp8266clock.local`, the default) or the device IP. The IP is printed on the serial
     monitor at connect (`WiFi connected, IP ...`) and scrolled on the display for a few
-    seconds ("WiFi connected! IP ... or esp8266clock.local").
+    seconds ("WiFi connected! IP ... or esp8266clock.local"). The second server,
+    `http://192.168.4.1`, is the setup hotspot. Pick it only while the hotspot is open.
 
     ## No authentication
 
     There is no authentication. Anyone on the LAN can change the timezone, the display
-    format or the brightness, and can start the font test. Use the device on the local
-    network only. Do not port-forward it to the internet.
+    format or the brightness, can start the font test and can restart NTP sync. The WiFi
+    settings (`/setwifi`, `/wifipower`) are only reachable on the setup hotspot, which
+    is open only after the FLASH button is held for 3 s and shows a random password on the
+    display. The hotspot's WPA password is the only protection: anyone who can read it on the
+    display and join the open hotspot can change the WiFi settings. Use the device on the local network only. Do not
+    port-forward it to the internet.
 
     ## Request and response format
 
     - Request bodies are JSON. The `Content-Type: application/json` header is recommended.
       On this device a plain `curl -d '{...}'` without it also works (tested), because the
       body is still read as raw text. An empty body is rejected with 400.
-    - Every response is JSON (`Content-Type: application/json`) and ends with a newline.
+    - Every response is JSON (`Content-Type: application/json`) and ends with a newline, except
+      `GET /tzlist`, which is gzip-compressed (`Content-Encoding: gzip`). Browsers and
+      Swagger UI decode it; `curl` needs `--compressed`.
     - Success responses have `"ok":true`. Error responses have `"ok":false` and an
       `"error"` message. The `error` strings are listed on each operation.
     - Paths with a trailing slash (`/ping/`, `/settz/`, `/resettz/`, `/setformat/`,
-      `/setbrightness/`, `/testfont/`) are accepted too. They are not listed as separate
+      `/setbrightness/`, `/testfont/`, `/setupstate/`, `/scan/`, `/setwifi/`, `/wifipower/`,
+      `/syncntp/`, `/closesetup/`, `/tzlist/`) are accepted too. They are not listed as separate
       operations.
 
     ## Other paths and methods
 
     - Any path that is not listed returns **404** with `{"ok":false,"error":"not found"}`.
-    - `/settz`, `/resettz`, `/setformat`, `/setbrightness` and `/testfont` answer any
-      method other than POST with **405** (`method not allowed, use POST`).
-    - `/ping`, `/time`, `/rtc` and `/status` answer any method other than GET with **405**
-      (`method not allowed, use GET`).
+    - `/settz`, `/resettz`, `/setformat`, `/setbrightness`, `/testfont`, `/syncntp`,
+      `/setwifi`, `/wifipower` and `/closesetup` answer any method other than POST with
+      **405** (`method not allowed, use POST`).
+    - `/ping`, `/time`, `/rtc`, `/status`, `/setupstate`, `/scan` and `/tzlist` answer any method other
+      than GET with **405** (`method not allowed, use GET`). `GET /` answers any other method
+      with **405** (`method not allowed, use GET`) too, except on the hotspot for a request
+      whose Host is not `192.168.4.1` (302, see above).
+    - On normal WiFi, `/setupstate`, `/scan`, `/setwifi`, `/wifipower` and `/closesetup`
+      return **403** (`only available on the setup hotspot (hold FLASH 3 s)`). `GET /` returns
+      **404** there.
 
     ## CORS (browser access)
 
@@ -89,7 +145,8 @@ info:
     behaviour is:
 
     - An `OPTIONS` preflight on each API path (`/ping`, `/time`, `/rtc`, `/status`, `/settz`,
-      `/resettz`, `/setformat`, `/setbrightness`, `/testfont`, and their trailing-slash forms)
+      `/resettz`, `/setformat`, `/setbrightness`, `/testfont`, `/setupstate`, `/scan`,
+      `/setwifi`, `/wifipower`, `/syncntp`, `/closesetup`, `/tzlist`, and their trailing-slash forms)
       returns **204** with
       `Access-Control-Allow-Methods: GET, POST, OPTIONS`,
       `Access-Control-Allow-Headers: Content-Type`, `Access-Control-Max-Age: 86400`.
@@ -118,8 +175,17 @@ info:
       `rtc`).
     - If WiFi drops, the clock keeps running on the ESP8266's internal timer. After the
       WiFi reconnects, it requests a fresh sync straight away.
+    - `POST /syncntp` restarts the NTP sync at once (202). It needs WiFi connected (409
+      otherwise). The reply is not in the 202 body: read the result from `GET /ping`
+      (`synced`) or `GET /time` (`last_ntp_sync_s`) a few seconds later.
+    - With WiFi turned off (`POST /wifipower` with `enabled: false`), NTP is not used and
+      the clock keeps the time from the DS3231 RTC. The device is not reachable on the LAN
+      while the radio is off (see the setup hotspot section).
     - A timezone change (`POST /settz`, `POST /resettz`) applies at once. It is done locally
       with the stored offset and needs no NTP fetch.
+    - `zone` is an optional IANA name (for example `Asia/Kolkata`) sent with `POST /settz`.
+      It is a label for clients such as a picker. The clock displays only `tz`. `zone` is
+      `null` when no name is stored.
     - `time` in `GET /ping` is local time in ISO 8601 form without an offset, for example
       `2026-12-06T14:30:05`. It is `null` only when there is no valid time (no NTP sync and
       no valid RTC time). `synced` tells whether NTP has synced; the time can be valid from
@@ -140,7 +206,8 @@ info:
 
     ## Persistence
 
-    - The timezone is stored in LittleFS as `/tz.txt`. The display format is stored as
+    - The timezone is stored in LittleFS as `/tz.txt`, and its optional IANA name as
+      `/tzname.txt`. The display format is stored as
       `/format.txt` (`1` for seconds mode, `0` for `HHMM`). The brightness is stored as
       `/brightness.txt` (decimal text, `0` to `15`).
     - All three files survive reboots and normal firmware uploads.
@@ -149,26 +216,44 @@ info:
     - If `/tz.txt` is missing or holds an invalid timezone, the clock uses `UTC0`. If
       `/format.txt` is missing, it uses `HHMM`. If `/brightness.txt` is missing, invalid or
       out of range (not `0` to `15`), it uses `1`.
-    - `/resettz` deletes `/tz.txt` and returns to `UTC0`. It does not change the display
+    - `/resettz` deletes `/tz.txt` and `/tzname.txt` and returns to `UTC0`. It does not change the display
       format or the brightness.
     - `/setformat`, `/setbrightness` and `/settz` changes are written to flash before the
       200 is returned. A flash failure returns 500 and leaves the setting unchanged.
     - The RTC time is not part of LittleFS persistence (see the DS3231 section above).
+    - The WiFi settings are saved to `/wifi.json` in LittleFS: the SSID, the password and
+      whether WiFi is enabled. `POST /setwifi` and `POST /wifipower` write it before the 200
+      is returned. A flash failure returns 500 and leaves the saved settings unchanged.
+      On a fresh flash, with no `/wifi.json`, the firmware uses the default credentials
+      compiled into the build until `POST /setwifi` saves new ones.
+    - `pio run -t uploadfs` and erasing the flash also wipe `/wifi.json`. After that, WiFi
+      setup needs the setup hotspot.
 tags:
   - name: Clock
-    description: Liveness check, NTP sync state and local time.
+    description: Liveness check, NTP sync state (including the manual `POST /syncntp`) and local time.
   - name: "Time & RTC"
     description: Read-only. UTC and local time with the source (for other devices on the LAN), DS3231 state and device health.
   - name: Timezone
-    description: Set or reset the POSIX TZ string used for the display.
+    description: Set or reset the POSIX TZ string used for the display, and list the IANA zones (`GET /tzlist`).
   - name: Display
     description: Switch between HHMM and HH MM SS, set the brightness and run the font test.
+  - name: "Setup hotspot"
+    description: >-
+      WiFi setup and power. These work only when the request arrives on the setup hotspot
+      (server `http://192.168.4.1`). Hold FLASH (GPIO0) 3 s to open it; the random 8-digit
+      password scrolls on the display. Elsewhere they return **403** with
+      `only available on the setup hotspot (hold FLASH 3 s)`. The stored SSID and password
+      are never returned. `GET /setupstate` shows the state, `GET /scan` lists the networks,
+      `POST /setwifi` saves the SSID and password, `POST /wifipower` turns the WiFi radio
+      off or on, and `POST /closesetup` closes the hotspot. `GET /` is the setup page.
 servers:
   - url: http://{host}
     variables:
       host:
         default: esp8266clock.local
         description: mDNS name or the device IP (e.g. 192.168.1.78), printed on serial and scrolled on the display at connect
+  - url: http://192.168.4.1
+    description: Setup hotspot (only while open)
 paths:
   /ping:
     get:
@@ -208,6 +293,7 @@ paths:
                     synced: true
                     source: "ntp"
                     tz: "IST-5:30"
+                    zone: "Asia/Kolkata"
                     seconds: true
                     brightness: 5
                     time: "2026-12-06T14:30:05"
@@ -219,6 +305,7 @@ paths:
                     synced: false
                     source: "rtc"
                     tz: "IST-5:30"
+                    zone: "Asia/Kolkata"
                     seconds: false
                     brightness: 1
                     time: "2026-12-06T22:58:33"
@@ -230,6 +317,7 @@ paths:
                     synced: false
                     source: "none"
                     tz: "UTC0"
+                    zone: null
                     seconds: false
                     brightness: 1
                     time: null
@@ -284,6 +372,7 @@ paths:
                     utc: "2026-12-08T17:28:33Z"
                     local: "2026-12-08T22:58:33+05:30"
                     tz: "IST-5:30"
+                    zone: "Asia/Kolkata"
                     source: "ntp"
                     last_ntp_sync_s: 31
                 rtc:
@@ -295,6 +384,7 @@ paths:
                     utc: "2026-12-08T17:28:33Z"
                     local: "2026-12-08T17:28:33+00:00"
                     tz: "UTC0"
+                    zone: null
                     source: "rtc"
                     last_ntp_sync_s: null
         '405':
@@ -445,6 +535,8 @@ paths:
                     wifi:
                       connected: true
                       rssi_dbm: -66
+                      enabled: true
+                      ap_active: false
                     time:
                       valid: true
                       source: "ntp"
@@ -468,6 +560,8 @@ paths:
                     wifi:
                       connected: false
                       rssi_dbm: null
+                      enabled: true
+                      ap_active: false
                     time:
                       valid: false
                       source: "none"
@@ -492,6 +586,71 @@ paths:
                   value:
                     ok: false
                     error: "method not allowed, use GET"
+  /tzlist:
+    get:
+      tags:
+        - Timezone
+      operationId: getTzList
+      summary: IANA zone list with POSIX TZ strings (gzip JSON, 419 zones)
+      description: |
+        The list of IANA time zones, each with the POSIX TZ string to send to `POST /settz`
+        as `tz`, a city label and an offset label. It is read-only, needs no request body and
+        is the same on the normal WiFi and on the setup hotspot. It is the list the setup page
+        uses.
+
+        The list holds **419 zones** from tzdata **2026f**. `tools/gen_tz_list.py` builds it on
+        the PC from the tzdata zone files, and each POSIX string is checked with the firmware's
+        own validator (`include/posix_tz.h`) before it is compiled into the firmware.
+
+        Each entry is `[zone, posix, city, offset]`, for example
+        `["Asia/Kolkata","IST-5:30","Kolkata","UTC+05:30"]`. `zone` is the IANA name to send as
+        `zone` in `POST /settz`. The offset label is the standard UTC offset, with ` DST` added
+        when the zone has a daylight-saving rule.
+
+        **The response is gzip-encoded:** `Content-Encoding: gzip`, `Cache-Control: max-age=86400`.
+        Browsers and Swagger UI decode it. `curl` needs `--compressed`:
+
+        ```sh
+        curl -s --compressed http://esp8266clock.local/tzlist
+        ```
+      responses:
+        '200':
+          description: The zone list. The body is gzip-encoded; the example below is the decoded JSON (three of the 419 entries).
+          headers:
+            Content-Encoding:
+              description: Always `gzip`. The body is gzip-compressed JSON.
+              schema:
+                type: string
+                enum:
+                  - gzip
+            Cache-Control:
+              description: The list only changes with a firmware build, so browsers may keep it for one day.
+              schema:
+                type: string
+                example: max-age=86400
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TzListResponse'
+              examples:
+                sample:
+                  summary: Three entries (Kolkata, New York, UTC) out of 419
+                  value:
+                    - ["Asia/Kolkata", "IST-5:30", "Kolkata", "UTC+05:30"]
+                    - ["America/New_York", "EST5EDT,M3.2.0,M11.1.0", "New York", "UTC-05:00 DST"]
+                    - ["Etc/UTC", "UTC0", "UTC", "UTC+00:00"]
+        '405':
+          description: Any method other than GET on /tzlist returns this, HEAD included. OPTIONS is the CORS preflight (204) and is not a 405. Shown for completeness.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                methodNotAllowed:
+                  summary: Non-GET method on /tzlist
+                  value:
+                    ok: false
+                    error: "method not allowed, use GET"
   /settz:
     post:
       tags:
@@ -504,6 +663,12 @@ paths:
         string is saved to flash (`/tz.txt`) and applied at once. No NTP fetch is needed.
 
         The string may be at most **64 characters**.
+
+        The optional `zone` is the **IANA name** of the zone (for example `Asia/Kolkata`),
+        saved to `/tzname.txt`. It is a label: the display uses only `tz`. Replies return it as
+        `zone`. A name is 1 to 40 characters of letters, digits, `/`, `_`, `+` and `-`. Leaving
+        `zone` out (or sending `null`) stores no name, and it clears any name stored before.
+        A bare POSIX string therefore gives `"zone": null`.
 
         ### POSIX TZ primer
 
@@ -538,7 +703,7 @@ paths:
         one in Swagger UI's example menu, then choose "Try it out".
       requestBody:
         required: true
-        description: JSON object with the `tz` key. The value is a POSIX TZ string of at most 64 characters.
+        description: JSON object with the `tz` key (a POSIX TZ string of at most 64 characters) and an optional `zone` key (an IANA name of at most 40 characters).
         content:
           application/json:
             schema:
@@ -546,55 +711,64 @@ paths:
             examples:
               utc:
                 summary: UTC (default)
-                value: {tz: "UTC0"}
+                value: {tz: "UTC0", zone: "Etc/UTC"}
               usEastern:
                 summary: US Eastern
-                value: {tz: "EST5EDT,M3.2.0,M11.1.0"}
+                value: {tz: "EST5EDT,M3.2.0,M11.1.0", zone: "America/New_York"}
               usCentral:
                 summary: US Central
-                value: {tz: "CST6CDT,M3.2.0,M11.1.0"}
+                value: {tz: "CST6CDT,M3.2.0,M11.1.0", zone: "America/Chicago"}
               usMountain:
                 summary: US Mountain
-                value: {tz: "MST7MDT,M3.2.0,M11.1.0"}
+                value: {tz: "MST7MDT,M3.2.0,M11.1.0", zone: "America/Denver"}
               arizona:
                 summary: Arizona (no DST)
-                value: {tz: "MST7"}
+                value: {tz: "MST7", zone: "America/Phoenix"}
               usPacific:
                 summary: US Pacific
-                value: {tz: "PST8PDT,M3.2.0,M11.1.0"}
+                value: {tz: "PST8PDT,M3.2.0,M11.1.0", zone: "America/Los_Angeles"}
               alaska:
                 summary: Alaska
-                value: {tz: "AKST9AKDT,M3.2.0,M11.1.0"}
+                value: {tz: "AKST9AKDT,M3.2.0,M11.1.0", zone: "America/Anchorage"}
               hawaii:
                 summary: Hawaii (no DST)
-                value: {tz: "HST10"}
+                value: {tz: "HST10", zone: "Pacific/Honolulu"}
               india:
                 summary: India (UTC+5:30)
-                value: {tz: "IST-5:30"}
+                value: {tz: "IST-5:30", zone: "Asia/Kolkata"}
               japan:
                 summary: Japan
-                value: {tz: "JST-9"}
+                value: {tz: "JST-9", zone: "Asia/Tokyo"}
               china:
                 summary: China (shares the CST abbreviation with US Central)
-                value: {tz: "CST-8"}
+                value: {tz: "CST-8", zone: "Asia/Shanghai"}
               southKorea:
                 summary: South Korea
-                value: {tz: "KST-9"}
+                value: {tz: "KST-9", zone: "Asia/Seoul"}
               singapore:
                 summary: Singapore
-                value: {tz: "<+08>-8"}
+                value: {tz: "<+08>-8", zone: "Asia/Singapore"}
               uae:
                 summary: UAE (Dubai)
-                value: {tz: "<+04>-4"}
+                value: {tz: "<+04>-4", zone: "Asia/Dubai"}
               uk:
                 summary: UK
-                value: {tz: "GMT0BST,M3.5.0/1,M10.5.0"}
+                value: {tz: "GMT0BST,M3.5.0/1,M10.5.0", zone: "Europe/London"}
               centralEurope:
                 summary: Central Europe
-                value: {tz: "CET-1CEST,M3.5.0,M10.5.0/3"}
+                value: {tz: "CET-1CEST,M3.5.0,M10.5.0/3", zone: "Europe/Berlin"}
               sydney:
                 summary: Sydney
-                value: {tz: "AEST-10AEDT,M10.1.0,M4.1.0/3"}
+                value: {tz: "AEST-10AEDT,M10.1.0,M4.1.0/3", zone: "Australia/Sydney"}
+              customNoName:
+                summary: Bare POSIX string, no zone name (omitting zone clears the stored name)
+                value: {tz: "<+03>-3"}
+              invalidZone:
+                summary: "Invalid: zone with a space (expect 400 \"zone\" must be an IANA name like Asia/Kolkata)"
+                value: {tz: "IST-5:30", zone: "Asia Kolkata"}
+              invalidZoneNumber:
+                summary: "Invalid: zone is a number (expect 400 \"zone\" must be an IANA name like Asia/Kolkata)"
+                value: {tz: "IST-5:30", zone: 5}
               invalidIanaName:
                 summary: "Invalid: IANA name (expect 400 invalid POSIX TZ string)"
                 value: {tz: "Asia/Kolkata"}
@@ -606,7 +780,7 @@ paths:
                 value: {}
       responses:
         '200':
-          description: The timezone was valid and saved. The body echoes the timezone in use, the display format and the brightness.
+          description: The timezone was valid and saved. The body echoes the timezone in use, its IANA name (`zone`, `null` when none), the display format and the brightness.
           content:
             application/json:
               schema:
@@ -617,6 +791,7 @@ paths:
                   value:
                     ok: true
                     tz: "IST-5:30"
+                    zone: "Asia/Kolkata"
                     seconds: false
                     brightness: 1
                 usEastern:
@@ -624,6 +799,7 @@ paths:
                   value:
                     ok: true
                     tz: "EST5EDT,M3.2.0,M11.1.0"
+                    zone: "America/New_York"
                     seconds: true
                     brightness: 5
         '400':
@@ -653,6 +829,11 @@ paths:
                   value:
                     ok: false
                     error: "invalid POSIX TZ string"
+                invalidZone:
+                  summary: The zone name has a character outside letters, digits, / _ + - or is longer than 40 characters
+                  value:
+                    ok: false
+                    error: '"zone" must be an IANA name like Asia/Kolkata'
         '405':
           description: Any method other than POST on /settz returns this. Shown for completeness.
           content:
@@ -684,7 +865,7 @@ paths:
       operationId: resetTimezone
       summary: Reset the timezone to UTC
       description: |
-        Deletes the stored timezone (`/tz.txt`) and switches back to `UTC0`. No request body
+        Deletes the stored timezone (`/tz.txt`) and its IANA name (`/tzname.txt`), and switches back to `UTC0`. `zone` is then `null`. No request body
         is needed. The display format and the brightness are not changed.
 
         Quick command: `curl -i -X POST http://esp8266clock.local/resettz`
@@ -701,6 +882,7 @@ paths:
                   value:
                     ok: true
                     tz: "UTC0"
+                    zone: null
                     seconds: false
                     brightness: 1
         '405':
@@ -780,6 +962,7 @@ paths:
                   value:
                     ok: true
                     tz: "IST-5:30"
+                    zone: "Asia/Kolkata"
                     seconds: true
                     brightness: 1
                 secondsOff:
@@ -787,6 +970,7 @@ paths:
                   value:
                     ok: true
                     tz: "UTC0"
+                    zone: null
                     seconds: false
                     brightness: 1
         '400':
@@ -912,6 +1096,7 @@ paths:
                   value:
                     ok: true
                     tz: "IST-5:30"
+                    zone: "Asia/Kolkata"
                     seconds: false
                     brightness: 0
                 medium:
@@ -919,6 +1104,7 @@ paths:
                   value:
                     ok: true
                     tz: "IST-5:30"
+                    zone: "Asia/Kolkata"
                     seconds: true
                     brightness: 5
                 max:
@@ -926,6 +1112,7 @@ paths:
                   value:
                     ok: true
                     tz: "UTC0"
+                    zone: null
                     seconds: false
                     brightness: 15
         '400':
@@ -1034,6 +1221,672 @@ paths:
                   value:
                     ok: false
                     error: "method not allowed, use POST"
+  /syncntp:
+    post:
+      tags:
+        - Clock
+      operationId: syncNtp
+      summary: Restart the NTP sync now
+      description: |
+        Restarts the SNTP client at once, the same call that runs when WiFi connects. It works
+        on the normal WiFi and on the setup hotspot. It has no request body.
+
+        The request returns **202** at once, before the sync is done. The reply comes a few
+        seconds later. Read the result from `GET /status` (`time.last_ntp_sync_s`) or
+        `GET /time` (`last_ntp_sync_s`). It returns **409** when WiFi is not connected.
+
+        Quick command: `curl -i -X POST http://esp8266clock.local/syncntp`
+      responses:
+        '202':
+          description: The NTP sync was started. The sync itself runs in the background.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncNtpResponse'
+              examples:
+                requested:
+                  summary: Sync requested
+                  value:
+                    ok: true
+                    requested: true
+        '405':
+          description: Any method other than POST on /syncntp returns this. Shown for completeness.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                methodNotAllowed:
+                  summary: Non-POST method on /syncntp
+                  value:
+                    ok: false
+                    error: "method not allowed, use POST"
+        '409':
+          description: WiFi is not connected (it is off, or it is still connecting), so no NTP sync can start.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                wifiNotConnected:
+                  summary: WiFi not connected
+                  value:
+                    ok: false
+                    error: "WiFi not connected"
+  /setupstate:
+    get:
+      tags:
+        - "Setup hotspot"
+      operationId: getSetupState
+      summary: Setup state (hotspot, WiFi, time, RTC, settings)
+      description: |
+        **Setup hotspot only.** On any other network it returns **403**.
+
+        It shows:
+
+        - `ap`: the hotspot name (`ssid`, always `esp8266clock-setup`), the number of stations
+          (`clients`) and `closes_in_s`: seconds until the hotspot closes with no station, or
+          `null` while a station is connected.
+        - `wifi`: `enabled` (the radio is on), `configured` (an SSID is stored), `state`, and
+          the `ip` and `rssi_dbm` when connected (`null` otherwise).
+          `state` is one of: `off` (radio off), `idle` (no connect attempt: no SSID stored or
+          the attempt stopped), `connecting`, `connected`, `not_found` (the SSID was not seen,
+          check the name and 2.4 GHz), `wrong_password`, `failed` (other connect failure).
+        - `time`: `valid`, `source` (`none`, `rtc` or `ntp`), `local` (ISO 8601 without an
+          offset, `null` when there is no valid time) and `last_ntp_sync_s`.
+        - `rtc`: `present`, `valid` and `battery` (`ok` or `check`; `null` when there is no RTC).
+        - `tz`, `zone`, `seconds` and `brightness`, the same settings as in `GET /ping`.
+
+        **The stored SSID and password are never returned.** `ap.ssid` is the name of the
+        hotspot itself, not the WiFi network. Use this endpoint to follow `POST /setwifi`
+        (poll `wifi.state` until it is `connected` or one of the failure states).
+
+        Quick command (on the hotspot): `curl -s http://192.168.4.1/setupstate`
+      responses:
+        '200':
+          description: The setup state. Secrets are not included.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SetupStateResponse'
+              examples:
+                connected:
+                  summary: WiFi connected, time from NTP, RTC valid, one station on the hotspot
+                  value:
+                    ok: true
+                    ap:
+                      ssid: "esp8266clock-setup"
+                      clients: 1
+                      closes_in_s: null
+                    wifi:
+                      enabled: true
+                      configured: true
+                      state: "connected"
+                      ip: "192.168.1.78"
+                      rssi_dbm: -67
+                    time:
+                      valid: true
+                      source: "ntp"
+                      local: "2026-12-09T00:17:08"
+                      last_ntp_sync_s: 72
+                    rtc:
+                      present: true
+                      valid: true
+                      battery: "ok"
+                    tz: "IST-5:30"
+                    zone: "Asia/Kolkata"
+                    seconds: true
+                    brightness: 0
+                notConfigured:
+                  summary: Fresh device, no WiFi settings stored, no time yet, no RTC
+                  value:
+                    ok: true
+                    ap:
+                      ssid: "esp8266clock-setup"
+                      clients: 0
+                      closes_in_s: 540
+                    wifi:
+                      enabled: true
+                      configured: false
+                      state: "idle"
+                      ip: null
+                      rssi_dbm: null
+                    time:
+                      valid: false
+                      source: "none"
+                      local: null
+                      last_ntp_sync_s: null
+                    rtc:
+                      present: false
+                      valid: false
+                      battery: null
+                    tz: "UTC0"
+                    zone: null
+                    seconds: false
+                    brightness: 1
+                wifiOff:
+                  summary: WiFi radio turned off (clock runs on the RTC)
+                  value:
+                    ok: true
+                    ap:
+                      ssid: "esp8266clock-setup"
+                      clients: 1
+                      closes_in_s: null
+                    wifi:
+                      enabled: false
+                      configured: true
+                      state: "off"
+                      ip: null
+                      rssi_dbm: null
+                    time:
+                      valid: true
+                      source: "rtc"
+                      local: "2026-12-09T00:21:44"
+                      last_ntp_sync_s: 5400
+                    rtc:
+                      present: true
+                      valid: true
+                      battery: "ok"
+                    tz: "IST-5:30"
+                    zone: "Asia/Kolkata"
+                    seconds: true
+                    brightness: 1
+        '403':
+          description: The request did not arrive on the setup hotspot.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                notHotspot:
+                  summary: Called over the normal WiFi
+                  value:
+                    ok: false
+                    error: "only available on the setup hotspot (hold FLASH 3 s)"
+        '405':
+          description: Any method other than GET on /setupstate returns this. Shown for completeness.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                methodNotAllowed:
+                  summary: Non-GET method on /setupstate
+                  value:
+                    ok: false
+                    error: "method not allowed, use GET"
+  /scan:
+    get:
+      tags:
+        - "Setup hotspot"
+      operationId: scanWifi
+      summary: List nearby WiFi networks (starts a scan on the first call)
+      description: |
+        **Setup hotspot only** (403 elsewhere). The scan does not block. The first call starts
+        a scan and returns **202**. Call again after a few seconds: **200** returns the list.
+        Results are cached for **30 s**, so calls within that time return the same list (200)
+        without a new scan. A call after the cache has expired starts a new scan (202).
+
+        The list holds 2.4 GHz networks found by the scan, one entry per SSID (the strongest
+        signal is kept), without hidden networks. It is sorted strongest first, with at most
+        **20** entries. Each entry has `ssid`, `rssi_dbm` and `secure` (`true` when the network
+        has a password).
+
+        A scan needs the WiFi radio on. With WiFi off, it returns **409**.
+
+        Quick command (on the hotspot): `curl -s http://192.168.4.1/scan`
+      responses:
+        '200':
+          description: The scan is done (or the cached result is still fresh). `networks` is strongest first.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScanResultsResponse'
+              examples:
+                found:
+                  summary: Two networks found
+                  value:
+                    ok: true
+                    scanning: false
+                    networks:
+                      - ssid: "MyNetwork"
+                        rssi_dbm: -52
+                        secure: true
+                      - ssid: "CafeGuest"
+                        rssi_dbm: -78
+                        secure: false
+                none:
+                  summary: Scan finished, no networks
+                  value:
+                    ok: true
+                    scanning: false
+                    networks: []
+        '202':
+          description: The scan has started (or is still running). Call again to get the list.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScanStartedResponse'
+              examples:
+                started:
+                  summary: Scan started
+                  value:
+                    ok: true
+                    scanning: true
+        '403':
+          description: The request did not arrive on the setup hotspot.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                notHotspot:
+                  summary: Called over the normal WiFi
+                  value:
+                    ok: false
+                    error: "only available on the setup hotspot (hold FLASH 3 s)"
+        '405':
+          description: Any method other than GET on /scan returns this. Shown for completeness.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                methodNotAllowed:
+                  summary: Non-GET method on /scan
+                  value:
+                    ok: false
+                    error: "method not allowed, use GET"
+        '409':
+          description: WiFi is off, so there is no station radio to scan with. Turn WiFi on first (POST /wifipower on the hotspot).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                wifiOff:
+                  summary: WiFi radio off
+                  value:
+                    ok: false
+                    error: "WiFi is off, turn it on to scan"
+        '500':
+          description: The WiFi scan could not be started.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                scanFailed:
+                  summary: Scan could not start
+                  value:
+                    ok: false
+                    error: "could not start WiFi scan"
+  /setwifi:
+    post:
+      tags:
+        - "Setup hotspot"
+      operationId: setWifi
+      summary: Save the WiFi SSID and password and connect
+      description: |
+        **Setup hotspot only** (403 elsewhere). Saves the SSID and password to LittleFS
+        (`/wifi.json`), turns the WiFi radio on and starts connecting. It returns **200** at
+        once. The hotspot stays open while the clock connects. Read the result from
+        `GET /setupstate` (`wifi.state`): `connected`, or `not_found`, `wrong_password` or
+        `failed`. The response does not include the password.
+
+        Rules:
+
+        - `ssid` is required: 1 to 32 characters.
+        - `password` is optional. Empty (`""`) is accepted and stored as empty, for a network
+          with no password. Otherwise it must be **8 to 63 characters** (WPA2 passphrase).
+          A `null` password counts as omitted.
+        - **Omitted password:** the stored password is kept only when the SSID is the same as
+          the one already stored. With a different SSID, the password is cleared.
+
+        The settings are written to flash before the 200 is returned. A flash failure returns
+        **500** and leaves the saved settings unchanged.
+
+        Quick command (on the hotspot, Swagger example "secured"):
+        `curl -i -X POST http://192.168.4.1/setwifi -H 'Content-Type: application/json' -d '{"ssid":"MyNetwork","password":"example-pass"}'`
+      requestBody:
+        required: true
+        description: JSON object with `ssid` (required) and `password` (optional). Send the password only when you want to change it.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetWifiRequest'
+            examples:
+              secured:
+                summary: Network with a password
+                value: {ssid: "MyNetwork", password: "example-pass"}
+              openNetwork:
+                summary: Network with no password (stored as empty)
+                value: {ssid: "CafeGuest", password: ""}
+              keepPassword:
+                summary: Same SSID, password omitted (keeps the stored password)
+                value: {ssid: "MyNetwork"}
+              invalidEmptySsid:
+                summary: "Invalid: empty SSID (expect 400 \"ssid\" must be 1-32 characters)"
+                value: {ssid: "", password: "example-pass"}
+              invalidSsidMissing:
+                summary: "Invalid: no ssid key (expect 400 \"ssid\" must be 1-32 characters)"
+                value: {password: "example-pass"}
+              invalidSsidTooLong:
+                summary: "Invalid: SSID of 33 characters (expect 400 \"ssid\" must be 1-32 characters)"
+                value: {ssid: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", password: "example-pass"}
+              invalidPasswordTooShort:
+                summary: "Invalid: password of 5 characters (expect 400 \"password\" must be empty or 8-63 characters)"
+                value: {ssid: "MyNetwork", password: "short"}
+              invalidPasswordTooLong:
+                summary: "Invalid: password of 64 characters (expect 400 \"password\" must be empty or 8-63 characters)"
+                value: {ssid: "MyNetwork", password: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_+=ABCDEFGHIJKLMNOP"}
+      responses:
+        '200':
+          description: The settings were saved and the clock is connecting. Poll GET /setupstate for the result. The hotspot stays open meanwhile.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SetWifiResponse'
+              examples:
+                connecting:
+                  summary: Saved, connecting
+                  value:
+                    ok: true
+                    connecting: true
+        '400':
+          description: The request was rejected. Nothing is saved and the WiFi settings are unchanged.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                missingBody:
+                  summary: No request body, or an empty body
+                  value:
+                    ok: false
+                    error: "missing JSON body"
+                invalidJson:
+                  summary: Body is not valid JSON
+                  value:
+                    ok: false
+                    error: "invalid JSON"
+                ssidLength:
+                  summary: The ssid key is missing, not a string, empty or longer than 32 characters
+                  value:
+                    ok: false
+                    error: "\"ssid\" must be 1-32 characters"
+                passwordLength:
+                  summary: The password is not a string, or is 1 to 7 or more than 63 characters
+                  value:
+                    ok: false
+                    error: "\"password\" must be empty or 8-63 characters"
+        '403':
+          description: The request did not arrive on the setup hotspot.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                notHotspot:
+                  summary: Called over the normal WiFi
+                  value:
+                    ok: false
+                    error: "only available on the setup hotspot (hold FLASH 3 s)"
+        '405':
+          description: Any method other than POST on /setwifi returns this. Shown for completeness.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                methodNotAllowed:
+                  summary: Non-POST method on /setwifi
+                  value:
+                    ok: false
+                    error: "method not allowed, use POST"
+        '500':
+          description: The settings could not be saved to flash. The WiFi settings are unchanged.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                saveFailed:
+                  summary: Could not write /wifi.json
+                  value:
+                    ok: false
+                    error: "could not save WiFi settings to flash"
+  /wifipower:
+    post:
+      tags:
+        - "Setup hotspot"
+      operationId: setWifiPower
+      summary: Turn the WiFi radio on or off
+      description: |
+        **Setup hotspot only** (403 elsewhere). Saves the choice to `/wifi.json` and applies it
+        at once.
+
+        - `enabled: false`: the WiFi radio is turned off. The clock stops connecting and the
+          LAN API (and the mDNS name) stops answering. The clock keeps running on the DS3231
+          RTC, and NTP is not used while the radio is off. The SSID and password stay stored.
+        - `enabled: true`: the radio is turned on and the clock connects with the stored
+          settings.
+
+        While the radio is off the device is not on the LAN, so turning it on again needs the
+        setup hotspot: hold FLASH (GPIO0) 3 s, then call this endpoint with `enabled: true`.
+
+        The settings are written to flash before the 200 is returned. A flash failure returns
+        **500** and leaves the setting unchanged.
+
+        Quick command (on the hotspot): `curl -i -X POST http://192.168.4.1/wifipower -H 'Content-Type: application/json' -d '{"enabled":false}'`
+      requestBody:
+        required: true
+        description: JSON object with the `enabled` key. The value must be the JSON literal `true` or `false`.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WifiPowerRequest'
+            examples:
+              radioOff:
+                summary: Turn WiFi off (clock runs on the RTC)
+                value: {enabled: false}
+              radioOn:
+                summary: Turn WiFi on (connects with the stored settings)
+                value: {enabled: true}
+              invalidString:
+                summary: "Invalid: string instead of boolean (expect 400 \"enabled\" must be true or false)"
+                value: {enabled: "off"}
+              invalidEmptyObject:
+                summary: "Invalid: no enabled key (expect 400 \"enabled\" must be true or false)"
+                value: {}
+      responses:
+        '200':
+          description: The WiFi radio setting was saved and applied. `enabled` is the new setting.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WifiPowerResponse'
+              examples:
+                off:
+                  summary: Radio off
+                  value:
+                    ok: true
+                    enabled: false
+                on:
+                  summary: Radio on
+                  value:
+                    ok: true
+                    enabled: true
+        '400':
+          description: The request was rejected. The WiFi setting is unchanged.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                missingBody:
+                  summary: No request body, or an empty body
+                  value:
+                    ok: false
+                    error: "missing JSON body"
+                invalidJson:
+                  summary: Body is not valid JSON
+                  value:
+                    ok: false
+                    error: "invalid JSON"
+                enabledNotBoolean:
+                  summary: The enabled key is missing, or its value is not true or false
+                  value:
+                    ok: false
+                    error: "\"enabled\" must be true or false"
+        '403':
+          description: The request did not arrive on the setup hotspot.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                notHotspot:
+                  summary: Called over the normal WiFi
+                  value:
+                    ok: false
+                    error: "only available on the setup hotspot (hold FLASH 3 s)"
+        '405':
+          description: Any method other than POST on /wifipower returns this. Shown for completeness.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                methodNotAllowed:
+                  summary: Non-POST method on /wifipower
+                  value:
+                    ok: false
+                    error: "method not allowed, use POST"
+        '500':
+          description: The setting could not be saved to flash. It is unchanged.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                saveFailed:
+                  summary: Could not write /wifi.json
+                  value:
+                    ok: false
+                    error: "could not save WiFi settings to flash"
+  /closesetup:
+    post:
+      tags:
+        - "Setup hotspot"
+      operationId: closeSetup
+      summary: Close the setup hotspot
+      description: |
+        **Setup hotspot only** (403 elsewhere). The hotspot closes right after the 200 has
+        been sent, and the normal WiFi resumes (when it is enabled). It has no request body.
+
+        Quick command (on the hotspot): `curl -i -X POST http://192.168.4.1/closesetup`
+      responses:
+        '200':
+          description: The hotspot will close after this response.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OkOnlyResponse'
+              examples:
+                closing:
+                  summary: Hotspot closing
+                  value:
+                    ok: true
+        '403':
+          description: The request did not arrive on the setup hotspot.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                notHotspot:
+                  summary: Called over the normal WiFi
+                  value:
+                    ok: false
+                    error: "only available on the setup hotspot (hold FLASH 3 s)"
+        '405':
+          description: Any method other than POST on /closesetup returns this. Shown for completeness.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                methodNotAllowed:
+                  summary: Non-POST method on /closesetup
+                  value:
+                    ok: false
+                    error: "method not allowed, use POST"
+  /:
+    get:
+      tags:
+        - "Setup hotspot"
+      operationId: getSetupPage
+      summary: Setup page (setup hotspot only)
+      description: |
+        On the **setup hotspot**, `GET /` returns the setup page (`text/html`), which is the
+        browser front end for the operations in this tag.
+
+        Captive portal: on the hotspot, a request whose `Host` is not `192.168.4.1` (for example
+        an OS connectivity probe) gets **302** with `Location: http://192.168.4.1/`. The probe
+        paths `/generate_204`, `/gen_204`, `/hotspot-detect.html`,
+        `/library/test/success.html`, `/connecttest.txt`, `/ncsi.txt`, `/fwlink`, `/redirect`,
+        `/success.txt` and `/canonical.html` do the same on the hotspot (302 to the setup
+        page). They are not listed as operations.
+
+        On the normal WiFi, `GET /` returns **404** (`not found`) and the probe paths return
+        404 too. The device has no web page there.
+
+        Quick command (on the hotspot): `curl -s http://192.168.4.1/`
+      responses:
+        '200':
+          description: The setup page, as HTML. Only on the hotspot, with the Host 192.168.4.1.
+          content:
+            text/html:
+              schema:
+                type: string
+              examples:
+                page:
+                  summary: Start of the setup page (abridged)
+                  value: "<!DOCTYPE html>\n<html lang=\"en\">\n<head>...</head>\n<body>...</body>\n</html>\n"
+        '302':
+          description: On the hotspot, the request was for another Host (captive portal or probe path). The browser is sent to the setup page. No body.
+          headers:
+            Location:
+              description: Always `http://192.168.4.1/`.
+              schema:
+                type: string
+                example: "http://192.168.4.1/"
+        '404':
+          description: Not the hotspot. The device has no web page on the normal WiFi.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                notFound:
+                  summary: GET / on the normal WiFi
+                  value:
+                    ok: false
+                    error: "not found"
+        '405':
+          description: Any method other than GET on / returns this (on the hotspot with the right Host, or on the normal WiFi). Shown for completeness.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                methodNotAllowed:
+                  summary: Non-GET method on /
+                  value:
+                    ok: false
+                    error: "method not allowed, use GET"
+
 components:
   schemas:
     PingResponse:
@@ -1045,6 +1898,7 @@ components:
         - synced
         - source
         - tz
+        - zone
         - seconds
         - brightness
         - time
@@ -1091,6 +1945,13 @@ components:
           pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$'
           description: "Local time in ISO 8601 form without an offset, `YYYY-MM-DDTHH:MM:SS`. Present whenever the time is valid (from NTP or from the RTC). `null` only when `source` is `none`."
           example: "2026-12-06T14:30:05"
+        zone:
+          type: string
+          nullable: true
+          maxLength: 40
+          description: "IANA zone name saved with the timezone (`POST /settz`), or `null` when none is stored. A label only: the display uses `tz`."
+          example: "Asia/Kolkata"
+
     TimeResponse:
       type: object
       description: Body for GET /time. The current time in UTC and local form, with the source.
@@ -1101,6 +1962,7 @@ components:
         - utc
         - local
         - tz
+        - zone
         - source
         - last_ntp_sync_s
       properties:
@@ -1147,6 +2009,13 @@ components:
           nullable: true
           description: Seconds since the last NTP sync. `null` if there was no NTP sync since boot.
           example: 31
+        zone:
+          type: string
+          nullable: true
+          maxLength: 40
+          description: "IANA zone name saved with the timezone (`POST /settz`), or `null` when none is stored. A label only: the display uses `tz`."
+          example: "Asia/Kolkata"
+
     TimeErrorResponse:
       type: object
       description: Body for GET /time when there is no valid time (503). Like the other errors, `ok` is `false`, and this one also gives `source`.
@@ -1304,6 +2173,8 @@ components:
           required:
             - connected
             - rssi_dbm
+            - enabled
+            - ap_active
           properties:
             connected:
               type: boolean
@@ -1314,6 +2185,14 @@ components:
               nullable: true
               description: WiFi signal strength in dBm. `null` while WiFi is not connected.
               example: -66
+            enabled:
+              type: boolean
+              description: "`false` when the WiFi radio is turned off (`POST /wifipower`). The clock then runs on the RTC."
+              example: true
+            ap_active:
+              type: boolean
+              description: "`true` while the setup hotspot is open (FLASH held 3 s, or opened once per boot when WiFi is not set up)."
+              example: false
         time:
           type: object
           required:
@@ -1388,6 +2267,7 @@ components:
       required:
         - ok
         - tz
+        - zone
         - seconds
         - brightness
       properties:
@@ -1411,6 +2291,13 @@ components:
           maximum: 15
           description: The current MAX7219 intensity, 0 to 15.
           example: 1
+        zone:
+          type: string
+          nullable: true
+          maxLength: 40
+          description: "IANA zone name saved with the timezone (`POST /settz`), or `null` when none is stored. A label only: the display uses `tz`."
+          example: "Asia/Kolkata"
+
     FontTestResponse:
       type: object
       description: Body for POST /testfont. It describes the test that has started.
@@ -1474,6 +2361,15 @@ components:
           maxLength: 64
           description: "POSIX TZ string, at most 64 characters. Grammar and examples are in the operation description (POSIX TZ primer)."
           example: "IST-5:30"
+        zone:
+          type: string
+          nullable: true
+          minLength: 1
+          maxLength: 40
+          pattern: '^[A-Za-z0-9/_+-]{1,40}$'
+          description: "Optional IANA zone name, for example `Asia/Kolkata`. A label saved with the timezone; the clock displays `tz`. Omit it (or send `null`) to store no name. Letters, digits, `/`, `_`, `+` and `-`, 1 to 40 characters. Not checked against the zone list."
+          example: "Asia/Kolkata"
+
     SetFormatRequest:
       type: object
       description: Body for POST /setformat. `seconds` must be the JSON literal `true` or `false`.
@@ -1496,3 +2392,338 @@ components:
           maximum: 15
           description: "MAX7219 intensity: `0` is the dimmest (the display stays on), `15` is the maximum. Keep it at 0 to 4 on USB power (see the power warning)."
           example: 1
+    SyncNtpResponse:
+      type: object
+      description: Body for POST /syncntp (202). The sync was started, it is not finished yet.
+      required:
+        - ok
+        - requested
+      properties:
+        ok:
+          type: boolean
+          enum:
+            - true
+          description: Always `true` for a success response.
+          example: true
+        requested:
+          type: boolean
+          enum:
+            - true
+          description: "Always `true`. The NTP sync was restarted."
+          example: true
+    OkOnlyResponse:
+      type: object
+      description: Success body for POST /closesetup.
+      required:
+        - ok
+      properties:
+        ok:
+          type: boolean
+          enum:
+            - true
+          description: Always `true` for a success response.
+          example: true
+    SetupStateResponse:
+      type: object
+      description: Body for GET /setupstate (hotspot only). It never includes the stored SSID or password.
+      required:
+        - ok
+        - ap
+        - wifi
+        - time
+        - rtc
+        - tz
+        - zone
+        - seconds
+        - brightness
+      properties:
+        ok:
+          type: boolean
+          enum:
+            - true
+          description: Always `true` for a success response.
+          example: true
+        ap:
+          type: object
+          description: The setup hotspot.
+          required:
+            - ssid
+            - clients
+            - closes_in_s
+          properties:
+            ssid:
+              type: string
+              description: Name of the hotspot itself (`esp8266clock-setup`). Not the WiFi network.
+              example: "esp8266clock-setup"
+            clients:
+              type: integer
+              minimum: 0
+              description: Number of stations connected to the hotspot.
+              example: 1
+            closes_in_s:
+              type: integer
+              minimum: 0
+              nullable: true
+              description: Seconds until the hotspot closes with no station. `null` while a station is connected.
+              example: null
+        wifi:
+          type: object
+          description: The WiFi station (normal network). The password is never shown.
+          required:
+            - enabled
+            - configured
+            - state
+            - ip
+            - rssi_dbm
+          properties:
+            enabled:
+              type: boolean
+              description: "`true` when the WiFi radio is on. `false` after `POST /wifipower` with `enabled: false`."
+              example: true
+            configured:
+              type: boolean
+              description: "`true` when an SSID is stored (from `POST /setwifi` or the build defaults)."
+              example: true
+            state:
+              type: string
+              enum:
+                - "off"
+                - idle
+                - connecting
+                - connected
+                - not_found
+                - wrong_password
+                - failed
+              description: "`off`: radio off. `idle`: no connect attempt (no SSID stored, or stopped). `connecting`: trying. `connected`. `not_found`: the SSID was not seen (check the name, 2.4 GHz only). `wrong_password`. `failed`: any other connect failure."
+              example: "connected"
+            ip:
+              type: string
+              nullable: true
+              description: IP address on the normal network. `null` while not connected.
+              example: "192.168.1.78"
+            rssi_dbm:
+              type: integer
+              nullable: true
+              description: Signal strength in dBm. `null` while not connected.
+              example: -67
+        time:
+          type: object
+          description: The time state (same source rules as GET /time).
+          required:
+            - valid
+            - source
+            - local
+            - last_ntp_sync_s
+          properties:
+            valid:
+              type: boolean
+              description: "`true` when there is a valid time (from NTP or the RTC)."
+              example: true
+            source:
+              type: string
+              enum:
+                - none
+                - rtc
+                - ntp
+              description: Where the time comes from.
+              example: "ntp"
+            local:
+              type: string
+              nullable: true
+              pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$'
+              description: Local time, ISO 8601 without an offset. `null` when there is no valid time.
+              example: "2026-12-09T00:17:08"
+            last_ntp_sync_s:
+              type: integer
+              minimum: 0
+              nullable: true
+              description: Seconds since the last NTP sync. `null` if there was none since boot.
+              example: 72
+        rtc:
+          type: object
+          description: The DS3231 state. `battery` is `null` when there is no RTC.
+          required:
+            - present
+            - valid
+            - battery
+          properties:
+            present:
+              type: boolean
+              description: "`true` when the DS3231 was found on I2C at boot."
+              example: true
+            valid:
+              type: boolean
+              description: "`true` when the RTC is present and its time is valid now."
+              example: true
+            battery:
+              type: string
+              nullable: true
+              enum:
+                - ok
+                - check
+              description: "`ok` or `check`, as in GET /rtc. `null` when there is no RTC."
+              example: "ok"
+        tz:
+          type: string
+          maxLength: 64
+          description: The POSIX TZ string in use.
+          example: "IST-5:30"
+        seconds:
+          type: boolean
+          description: "`true` for `HH MM SS` (seconds mode)."
+          example: true
+        brightness:
+          type: integer
+          minimum: 0
+          maximum: 15
+          description: The MAX7219 intensity, 0 to 15.
+          example: 0
+        zone:
+          type: string
+          nullable: true
+          maxLength: 40
+          description: "IANA zone name saved with the timezone (`POST /settz`), or `null` when none is stored. A label only: the display uses `tz`."
+          example: "Asia/Kolkata"
+
+    ScanStartedResponse:
+      type: object
+      description: Body for GET /scan (202). The scan is running; call again for the list.
+      required:
+        - ok
+        - scanning
+      properties:
+        ok:
+          type: boolean
+          enum:
+            - true
+          description: Always `true` for a success response.
+          example: true
+        scanning:
+          type: boolean
+          enum:
+            - true
+          description: Always `true` here.
+          example: true
+    ScanResultsResponse:
+      type: object
+      description: Body for GET /scan (200). The list of networks, strongest first, at most 20.
+      required:
+        - ok
+        - scanning
+        - networks
+      properties:
+        ok:
+          type: boolean
+          enum:
+            - true
+          description: Always `true` for a success response.
+          example: true
+        scanning:
+          type: boolean
+          enum:
+            - false
+          description: Always `false` here.
+          example: false
+        networks:
+          type: array
+          maxItems: 20
+          items:
+            $ref: '#/components/schemas/ScanNetwork'
+    ScanNetwork:
+      type: object
+      description: One network from the scan. One entry per SSID, with its strongest signal.
+      required:
+        - ssid
+        - rssi_dbm
+        - secure
+      properties:
+        ssid:
+          type: string
+          maxLength: 32
+          description: Network name (SSID).
+          example: "MyNetwork"
+        rssi_dbm:
+          type: integer
+          description: Signal strength in dBm (closer to 0 is stronger).
+          example: -52
+        secure:
+          type: boolean
+          description: "`true` when the network uses encryption (needs a password)."
+          example: true
+    SetWifiRequest:
+      type: object
+      description: Body for POST /setwifi. `ssid` is required; `password` is optional.
+      required:
+        - ssid
+      properties:
+        ssid:
+          type: string
+          minLength: 1
+          maxLength: 32
+          description: WiFi network name, 1 to 32 characters. Must be a 2.4 GHz network.
+          example: "MyNetwork"
+        password:
+          type: string
+          nullable: true
+          maxLength: 63
+          description: "WPA2 passphrase, 8 to 63 characters, or empty (`\"\"`) for a network with no password. Omitted or `null` keeps the stored password only when the SSID is unchanged; otherwise it is cleared."
+          example: "example-pass"
+    SetWifiResponse:
+      type: object
+      description: Body for POST /setwifi (200). The settings are saved and the clock is connecting.
+      required:
+        - ok
+        - connecting
+      properties:
+        ok:
+          type: boolean
+          enum:
+            - true
+          description: Always `true` for a success response.
+          example: true
+        connecting:
+          type: boolean
+          enum:
+            - true
+          description: Always `true`. Read the result from GET /setupstate (`wifi.state`).
+          example: true
+    WifiPowerRequest:
+      type: object
+      description: Body for POST /wifipower. `enabled` must be the JSON literal `true` or `false`.
+      required:
+        - enabled
+      properties:
+        enabled:
+          type: boolean
+          description: "`true` turns the WiFi radio on, `false` turns it off (the clock then runs on the RTC)."
+          example: false
+    WifiPowerResponse:
+      type: object
+      description: Body for POST /wifipower (200). The setting now in use.
+      required:
+        - ok
+        - enabled
+      properties:
+        ok:
+          type: boolean
+          enum:
+            - true
+          description: Always `true` for a success response.
+          example: true
+        enabled:
+          type: boolean
+          description: The WiFi radio setting now in use.
+          example: false
+    TzListResponse:
+      type: array
+      description: "Body for GET /tzlist after gzip decoding. One entry per IANA zone (419 from tzdata 2026f). Each entry is [zone, POSIX TZ string, city label, offset label]. The offset label is the standard UTC offset (UTC+HH:MM or UTC-HH:MM), with DST added when the zone has a daylight-saving rule."
+      items:
+        type: array
+        minItems: 4
+        maxItems: 4
+        items:
+          type: string
+      example:
+        - ["Asia/Kolkata", "IST-5:30", "Kolkata", "UTC+05:30"]
+        - ["America/New_York", "EST5EDT,M3.2.0,M11.1.0", "New York", "UTC-05:00 DST"]
+        - ["Etc/UTC", "UTC0", "UTC", "UTC+00:00"]
