@@ -58,14 +58,21 @@ Earlier runs on the same evening:
 
 | Run | Date / time (UTC) | HTTP median | RTC median | Notes |
 |---|---|---|---|---|
-| 1 | | | | |
-| 2 | | | | |
-| 3 | | | | |
-| 4 | | | | |
-| 5 | | | | |
-| **Average** | | | | |
+| 1 | 2026-12-13 17:42:44 | −474.5 ms | −470.7 ms | DS3231 25.75 °C |
+| 2 | 2026-12-13 17:43:10 | −474.1 ms | −471.4 ms | 25.5 °C |
+| 3 | 2026-12-13 17:43:36 | −474.6 ms | −472.2 ms | 25.5 °C |
+| 4 | 2026-12-13 17:44:03 | −475.0 ms | −473.6 ms | 25.5 °C |
+| 5 | 2026-12-13 17:44:29 | −475.2 ms | −469.8 ms | 25.5 °C |
+| **Average** | | **−474.7 ms** | **−471.5 ms** | |
 
-Drift = average RTC offset − baseline (−14 ms) = ____ ms over ____ days, which is ____ ppm. To get ppm, divide the drift in seconds by the elapsed seconds and multiply by 10⁶.
+Measured over the setup hotspot (192.168.4.1), 20 samples per run, about 2 min after boot. `GET /status` showed source `rtc`, no NTP sync since boot, and the RTC valid. The oscillator-stopped flag was clear, so the backup cell kept the DS3231 running for the whole test. Battery "ok". As expected, SNTP gave no reply.
+
+Drift = average RTC offset − baseline (−14 ms) = **−458 ms over 4.92 days** (425,004 s, from 2026-12-08 19:40:12 to 2026-12-13 17:43:36 UTC), which is **−1.08 ppm**. The RTC runs slow.
+- This is within the DS3231's ±2 ppm specification, but more than the ±0.1–0.3 s that is typical at a steady room temperature.
+- The temperature while unpowered wasn't logged, so its effect is unknown.
+- The uncertainty is about ±20 ms. That comes from the RTC write and the baseline, and is under 0.05 ppm.
+
+To get ppm, divide the drift in seconds by the elapsed seconds and multiply by 10⁶.
 
 ## Test 2: RTC on USB power (VCC), WiFi off, 5 days
 
@@ -73,6 +80,13 @@ This is the same as test 1, except that USB stays plugged in.
 - **During the test**, the clock runs from the RTC and re-reads it every hour, and the DS3231 runs from VCC.
 - **When starting**, begin with a fresh NTP sync (step 1 above), then turn WiFi off.
 - **After 5 days**, measure over the hotspot before turning WiFi on. Without a reboot the NTP server may still be running, but its time now comes from the RTC (stratum 3, reference "RTC"), so the SNTP row is also usable.
+
+**Started:** 2026-12-14.
+- WiFi was turned on from the setup page right after test 1. The RTC was rewritten from NTP at about 15:38:57 UTC.
+- The starting offset, measured with `esp8266clock.local` (20 samples), was SNTP −107.9 ms, HTTP −109.4 ms and **RTC −108.4 ms**. The DS3231 was at 24.25 °C.
+  - This is larger than test 1's −14 ms, probably because the first NTP sync after WiFi reconnects can be off by about 0.1 s.
+  - **Use −108 ms as this test's baseline.**
+- WiFi was turned off at about 15:43 UTC. The clock is on a USB charger, not connected to the PC. Check on 2026-12-19.
 
 | Run | Date / time (UTC) | SNTP median | HTTP median | RTC median | Notes |
 |---|---|---|---|---|---|
@@ -83,4 +97,4 @@ This is the same as test 1, except that USB stays plugged in.
 | 5 | | | | | |
 | **Average** | | | | | |
 
-Drift = ____ ms over ____ days, which is ____ ppm. Compare this with test 1: temperature and supply voltage both affect the DS3231's compensation.
+Drift = average RTC offset − baseline (−108 ms) = ____ ms over ____ days, which is ____ ppm. Compare this with test 1 (−1.08 ppm): temperature and supply voltage both affect the DS3231's compensation.
